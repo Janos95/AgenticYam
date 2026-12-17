@@ -1,0 +1,131 @@
+"""Finite paths in the one supervised bench setup. Metres, radians, seconds."""
+
+from dataclasses import dataclass
+
+import mujoco as mj
+import numpy as np
+
+from .cell import Cell
+
+REST = np.array([3.0695, 0.0, 0.0, -0.0891, -0.0006, -0.0269])
+VIEW1 = np.array([3.04, 0.32, 0.39, -0.15, 0.0, 0.0])
+VIEW2 = np.array([2.79, 0.45, 0.52, -0.21, 0.01, 0.0])
+DOWN = np.array([[0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
+
+
+@dataclass
+class Step:
+    name: str
+    q: np.ndarray
+    seconds: float
+    wait: float = 0.6
+
+
+def survey():
+    return [
+        Step("hold", REST, 0.25, 0.85),
+        Step("A", VIEW1, 4.0),
+        Step("B", VIEW2, 3.0),
+        Step("back", VIEW1, 3.0, 0.08),
+        Step("park", REST, 4.0),
+    ]
+
+
+def blend(u):
+    u = min(1.0, max(0.0, u))
+    return u**3 * (10 + u * (-15 + 6 * u))
+
+
+def verify_path(steps, scan=True, pick=False, *, start_q=None, require_rest=True, quiet=False):
+    if pick:
+        from .pickup import clearance as check_rim
+    c = Cell()
+    start = REST if start_q is None else np.array(start_q)
+    low = np.inf
+    vmax = 0.0
+    clearance = np.inf
+    count = 0
+    for step in steps:
+        if not np.all(np.isfinite(step.q)) or step.seconds <= 0:
+            raise ValueError("Invalid step")
+        if np.max(abs(step.q - start)) * 1.875 / step.seconds > 0.28:
+            raise ValueError(f"Fast joint step {step.name}")
+        n = int(np.ceil(step.seconds * 100))
+        last = c.pose(start)[0]
+        for i in range(n + 1):
+            q = start + (step.q - start) * blend(i / n)
+            p, R = c.pose(q)
+            if (
+                np.min(q - c.limits[:, 0]) < -0.0001
+                or np.max(q - c.limits[:, 1]) > 0.0001
+                or not np.all(np.isfinite(p))
+            ):
+                raise ValueError("Joint limit")
+            if scan and (p[0] < -0.29 or abs(p[1]) > 0.13 or not 0.135 < p[2] < 0.32):
+                raise ValueError(f"Outside survey bounds at {p}")
+            if pick:
+                check_rim(p, R)
+            if not scan and not pick and (p[0] < -0.365 or abs(p[1]) > 0.16):
+                raise ValueError(f"Outside stereo bounds: {p}")
+            if not (-0.60 < p[0] < -0.20 and -0.06 < p[1] < 0.29 and 0.13 < p[2] < 0.49):
+                raise ValueError(f"Workspace {p}")
+            v = np.linalg.norm(last - p) * n / step.seconds
+            vmax = max(vmax, v)
+            if v > 0.105:
+                raise ValueError(f"Fast tip at {step.name}: {v:.3f} m/s")
+            last = p
+            # Exclude adjacent links, finger mechanism and fixed base/link1 overlap in SDK CAD.
+            for a in range(6):
+                for b in range(a + 2, 9):
+                    dist = mj.mj_geomDistance(c.m, c.d, a, b, 0.03, None)
+                    clearance = min(clearance, dist)
+                    if dist < 0.004:
+                        raise ValueError(f"Self clearance {a}/{b} {dist:.4f}")
+            # Conservative wrist, camera and fingers envelope from the printed mount and SDK.
+            for off, radius in [
+                ([0, 0, -0.045], 0.064),
+                ([0, 0, -0.116], 0.067),
+                ([0, -0.0695, -0.096], 0.048),
+            ]:
+                h = p[2] + R[2] @ off - radius
+                low = min(low, h)
+                if h < 0.050:
+                    raise ValueError(f"Hand too low {h:.4f} m")
+            count += 1
+        if not quiet:
+            print(step.name, "tip mm", np.round(p * 1000, 1))
+        start = step.q
+    if require_rest and not np.allclose(start, REST, atol=0.001):
+        raise ValueError("Missing rest return")
+    if not quiet:
+        print(
+            f"{count} samples, peak tip speed {vmax * 1000:.1f} mm/s, min hand-table bound {low * 1000:.1f} mm, nonadjacent arm clearance {clearance * 1000:.1f} mm"
+        )
+    return vmax, low, clearance
+
+
+if __name__ == "__main__":
+    verify_path(survey())
+
+
+def pose_goal(name, p, seconds, wait=0.75, R=DOWN, seed=None):
+    """Absolute tip pose in base coordinates. IK failure never returns a partial goal."""
+    c = Cell()
+    if seed is None:
+        seed = [2.86, 1.18, 0.54, 0.64, -0.28, 0.0]
+    q, error = c.ik(seed, p, R)
+    if not np.all(np.isfinite(error)) or np.linalg.norm(error) > 0.00015:
+        raise ValueError(f"Unreachable tip goal {name}")
+    return Step(name, q, seconds, wait)
+
+
+def stereo():
+    return [
+        Step("hold", REST, 0.25),
+        Step("A", VIEW1, 3.7),
+        pose_goal("C", [-0.345, 0.020, 0.235], 5.7, 1.1),
+        pose_goal("D", [-0.345, 0.145, 0.235], 5.4, 1.1),
+        pose_goal("E", [-0.345, 0.08, 0.285], 3.8, 0.85),
+        Step("back", VIEW1, 5.7, 0.14),
+        Step("park", REST, 3.7),
+    ]
