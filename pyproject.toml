@@ -1,0 +1,28 @@
+[project]
+name = "agentic-yam"
+version = "0.1.0"
+description = "Local YAM bring-up, camera checks and control on Apple silicon"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "python-can==4.5.0",
+    "pyusb>=1.3.1,<2",
+    "gs-usb==0.3.1",
+    "numpy>=1.26",
+    "i2rt",
+    "mink<1.0",
+]
+
+[tool.uv]
+build-constraint-dependencies = ["scikit-build-core<0.10"]
+
+[dependency-groups]
+dev = ["pytest>=8,<10","ruff>=0.10"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.uv.sources]
+i2rt = { git = "https://github.com/i2rt-robotics/i2rt.git", rev = "efd1e43186abfc5a9659d8d50823dbc900198447" }
