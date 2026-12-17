@@ -48,3 +48,7 @@ Start the panel with `.local/stop .local/panel` using an existing private panel 
 Manual STOP and a 100 second idle timeout both require operator action. After two healthy seconds, the panel can offer Resume and, with open jaws during the operating phase, Park. Confirm only after inspecting the scene. Console recovery is limited to a timing hold. Park returns via the observation pose with the jaws open. It has no object avoidance. Wait for the terminal to confirm all drives disabled.
 
 Render an existing run offline with `uv run python tools/replay_arm.py captures/agent-YYYYMMDD-HHMMSS`. The recording preserves the time between samples, including frozen frames during a hold. It buffers up to 1,450 frames. Action snapshots and measurements are stored separately.
+
+### Floating panel
+
+The live ELP preview remains on while the panel runs. The last three commands are ordered left to right. A pending tile shows dots until the client receives its result. Hold a thumbnail for the wrist image, or hold with Option for the corresponding jaw crop. Thumbnails show the observations made available to the model. The panel cannot tell which image the model inspected. Its video preview is independent of the controller's timestamp checks. The stop is software only.

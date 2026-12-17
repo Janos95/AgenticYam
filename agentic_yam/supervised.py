@@ -15,7 +15,7 @@ from i2rt.robots.utils import _load_arm_config
 from .camera import Camera
 from .cell import Cell
 from .diagnostics import ARM, SCALES, check_idle, read_uint, response, verify
-from .interlock import label, latch, stopped
+from .interlock import PANEL, label, latch, stopped
 from .path import REST, Step, blend, stereo, survey, verify_path
 from .transport import MacBus, prefer_interactive
 
@@ -178,6 +178,9 @@ def run():
         return
     if kind == "agent":
         workspace = new_workspace()
+        source = PANEL / "source.new"
+        source.write_text(workspace.name)
+        source.replace(PANEL / "source")
     prefer_interactive()
     serial = verify()
     folder = Path("captures") / time.strftime(kind + "-%Y%m%d-%H%M%S")
