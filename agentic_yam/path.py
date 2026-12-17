@@ -36,14 +36,31 @@ def blend(u):
     return u**3 * (10 + u * (-15 + 6 * u))
 
 
-def verify_path(steps, scan=True, pick=False, *, start_q=None, require_rest=True, quiet=False):
-    if pick:
-        from .pickup import clearance as check_rim
+def clearance(p, R):
+    """Fixed bench envelope and conservative gripper, wrist and camera heights."""
+    if not (-0.477 < p[0] < -0.2 and -0.04 < p[1] < 0.167 and 0.12 < p[2] < 0.505):
+        raise ValueError("Workspace limit")
+    low = min(
+        p[2] + R[2] @ off - radius
+        for off, radius in (
+            ([0, 0, -0.045], 0.064),
+            ([0, 0, -0.116], 0.067),
+            ([0, -0.0695, -0.096], 0.048),
+        )
+    )
+    if not np.isfinite(low) or low < 0.050:
+        raise ValueError("Table clearance")
+    return low
+
+
+def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=False):
+    if mode not in ("agent", "survey", "stereo"):
+        raise ValueError("Unknown mode")
     c = Cell()
     start = REST if start_q is None else np.array(start_q)
     low = np.inf
     vmax = 0.0
-    clearance = np.inf
+    separation = np.inf
     count = 0
     for step in steps:
         if not np.all(np.isfinite(step.q)) or step.seconds <= 0:
@@ -61,11 +78,9 @@ def verify_path(steps, scan=True, pick=False, *, start_q=None, require_rest=True
                 or not np.all(np.isfinite(p))
             ):
                 raise ValueError("Joint limit")
-            if scan and (p[0] < -0.29 or abs(p[1]) > 0.13 or not 0.135 < p[2] < 0.32):
+            if mode == "survey" and (p[0] < -0.29 or abs(p[1]) > 0.13 or not 0.135 < p[2] < 0.32):
                 raise ValueError(f"Outside survey bounds at {p}")
-            if pick:
-                check_rim(p, R)
-            if not scan and not pick and (p[0] < -0.365 or abs(p[1]) > 0.16):
+            if mode == "stereo" and (p[0] < -0.365 or abs(p[1]) > 0.16):
                 raise ValueError(f"Outside stereo bounds: {p}")
             if not (-0.60 < p[0] < -0.20 and -0.06 < p[1] < 0.29 and 0.13 < p[2] < 0.49):
                 raise ValueError(f"Workspace {p}")
@@ -78,19 +93,10 @@ def verify_path(steps, scan=True, pick=False, *, start_q=None, require_rest=True
             for a in range(6):
                 for b in range(a + 2, 9):
                     dist = mj.mj_geomDistance(c.m, c.d, a, b, 0.03, None)
-                    clearance = min(clearance, dist)
+                    separation = min(separation, dist)
                     if dist < 0.004:
                         raise ValueError(f"Self clearance {a}/{b} {dist:.4f}")
-            # Conservative wrist, camera and fingers envelope from the printed mount and SDK.
-            for off, radius in [
-                ([0, 0, -0.045], 0.064),
-                ([0, 0, -0.116], 0.067),
-                ([0, -0.0695, -0.096], 0.048),
-            ]:
-                h = p[2] + R[2] @ off - radius
-                low = min(low, h)
-                if h < 0.050:
-                    raise ValueError(f"Hand too low {h:.4f} m")
+            low = min(low, clearance(p, R))
             count += 1
         if not quiet:
             print(step.name, "tip mm", np.round(p * 1000, 1))
@@ -99,13 +105,13 @@ def verify_path(steps, scan=True, pick=False, *, start_q=None, require_rest=True
         raise ValueError("Missing rest return")
     if not quiet:
         print(
-            f"{count} samples, peak tip speed {vmax * 1000:.1f} mm/s, min hand-table bound {low * 1000:.1f} mm, nonadjacent arm clearance {clearance * 1000:.1f} mm"
+            f"{count} samples, peak tip speed {vmax * 1000:.1f} mm/s, min hand-table bound {low * 1000:.1f} mm, nonadjacent arm clearance {separation * 1000:.1f} mm"
         )
-    return vmax, low, clearance
+    return vmax, low, separation
 
 
 if __name__ == "__main__":
-    verify_path(survey())
+    verify_path(survey(), mode="survey")
 
 
 def pose_goal(name, p, seconds, wait=0.75, R=DOWN, seed=None):

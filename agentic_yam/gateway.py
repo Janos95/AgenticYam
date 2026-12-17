@@ -1,51 +1,25 @@
 """Validated Cartesian actions in the supervised YAM bench frame. No USB in this module."""
 
 import math
-from pathlib import Path
 
 import numpy as np
 
 from .cell import Cell
 from .path import REST, VIEW1, Step, pose_goal, verify_path
 
-ROOT = Path(__file__).resolve().parents[1] / ".local" / "live"
 START = np.array([-0.345, 0.074, 0.247])
-DROP = np.array([-0.285, 0.026, 0.242])
 
 
 def prepare():
     steps = [Step("A", VIEW1, 3.7), pose_goal("pre", START, 5.6)]
     verify_path(
         steps + [Step("back", VIEW1, 5.6), Step("park", REST, 3.7)],
-        scan=False,
-        pick=True,
         quiet=True,
     )
     return steps
 
 
-def validate_goal(start, target, loaded, anchor, trial_done, clear):
-    x, y, z = target
-    if not np.isfinite(target).all() or not (
-        -0.470 <= x <= -0.275 and 0.012 <= y <= 0.115 and 0.202 <= z <= 0.476
-    ):
-        raise ValueError("Outside approved bench bounds")
-    if x < -0.412 and z < 0.207:
-        raise ValueError("Too low near rim")
-    if np.linalg.norm(target - start) > 0.102:
-        raise ValueError("Limit each move to 100 mm")
-    if loaded:
-        if not trial_done and (z > start[2] + 0.0125 or z < start[2]):
-            raise ValueError("First lift at most 12 mm, vertically")
-        if not clear and np.linalg.norm(target[:2] - anchor[:2]) > 0.005:
-            raise ValueError("Keep lifting vertically until clear of glass")
-        if clear and z < 0.445 and x < -0.32:
-            raise ValueError("Move over clear table before descending")
-    if x < -0.41 and start[0] > -0.38:
-        raise ValueError("Stop for a fresh approach view before reaching over rim")
-
-
-def route(nominal, waypoints, rest=False, slow=False):
+def route(nominal, waypoints, rest=False):
     """Run IK and dense checks in a separate process while the arm continues to hold."""
     c = Cell()
     current = nominal.copy()
@@ -60,7 +34,7 @@ def route(nominal, waypoints, rest=False, slow=False):
             s.seconds = max(
                 0.98,
                 1.875 * np.max(abs(s.q - current)) / 0.235,
-                1.875 * (length / n) / (0.032 if slow else 0.064),
+                1.875 * (length / n) / 0.032,
             )
             current = s.q
             legs.append(s)
@@ -75,32 +49,23 @@ def route(nominal, waypoints, rest=False, slow=False):
         )
     if not legs:
         raise ValueError("No route")
-    verify_path(legs, scan=False, pick=True, start_q=nominal, require_rest=rest, quiet=True)
+    verify_path(legs, start_q=nominal, require_rest=rest, quiet=True)
     return legs
 
 
-def retreat(p):
-    # Back away from the glass before going down. Empty hand only.
-    pts = []
-    x, y, z = p
-    if x < -0.382:
-        if z < 0.244:
-            pts.append([x, y, 0.25])
-        pts.append([-0.35, y, max(0.25, z)])
-    if z > 0.34:
-        pts.append([-0.34, 0.074, 0.335])
-    pts.append(START.tolist())
-    return pts
-
-
-def decode(cmd, p, loaded, anchor, trial_done, clear):
+def decode(cmd, p):
+    """Map one tool request to a target. No task state influences the action."""
     op, *args = cmd
-    if op in ("move", "delta") and len(args) == 3:
-        xyz = np.array([float(v) for v in args]) * 0.001
-        if op == "delta":
-            xyz += p
-        validate_goal(p, xyz, loaded, anchor, trial_done, clear)
-        return xyz
-    if op not in ("open", "close", "view", "park") or args:
+    if op in ("open", "close", "park", "view") and not args:
+        return None
+    if op not in ("move", "delta") or len(args) != 3:
         raise ValueError("Unknown operation")
-    return None
+    target = np.array([float(a) for a in args]) / 1000
+    if op == "delta":
+        target += p
+    x, y, z = target
+    if not (-0.470 <= x <= -0.275 and 0.012 <= y <= 0.115 and 0.202 <= z <= 0.476):
+        raise ValueError("Workspace limit")
+    if np.linalg.norm(target - p) > 0.100000001:
+        raise ValueError("Step limit")
+    return target

@@ -34,12 +34,12 @@ def test_stops_while_running(monkeypatch):
 
 
 def test_geometry():
-    v, h, d = verify_path(survey())
+    v, h, d = verify_path(survey(), mode="survey")
     assert v < 0.06 and h > 0.08 and d > 0.005
     with pytest.raises(ValueError):
         verify_path([Step("overspeed", REST + 0.2, 0.01)])
     with pytest.raises(ValueError):
-        verify_path([Step("outside", REST + np.array([0, 0, 0, 0.4, 0, 0]), 4)])
+        verify_path([Step("outside", REST + np.array([0, 0, 0, 0.4, 0, 0]), 4)], mode="survey")
 
 
 def test_deny_wrong_frames():
@@ -53,65 +53,6 @@ def test_deny_wrong_frames():
         with pytest.raises(ValueError):
             sup.exchange(bus, idx, d, True)
     bus._send.assert_not_called()
-
-
-def test_pickup_and_rim():
-    from agentic_yam.path import DOWN
-    from agentic_yam.pickup import clearance, plan
-
-    steps = plan()
-    assert steps[-1].name == "park"
-    c = Cell()
-    for step in steps:
-        p, r = c.pose(step.q)
-        clearance(p, r)
-    with pytest.raises(ValueError):
-        clearance(np.array([-0.44, 0.07, 0.181]), DOWN)
-
-
-def test_transfer_without_hardware(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-
-    from agentic_yam import pickup as pick
-
-    ticks = [0.0]
-    monkeypatch.setattr(pick, "time", SimpleNamespace(monotonic=lambda: ticks[0]))
-    monkeypatch.setattr(pick, "label", lambda *args: None)
-    monkeypatch.setattr(pick, "stopped", lambda: False)
-    monkeypatch.setattr(pick.Transfer, "gate", lambda self, name: True)
-
-    class DryArm:
-        def __init__(self):
-            self.cell = Cell()
-            self.t = 0.0
-            self.q = REST.copy()
-            self.bus = None
-
-        def tick(self, q):
-            ticks[0] += 0.008
-            self.t = ticks[0]
-            self.q += 0.4 * (q - self.q)
-
-    class DryCam:
-        latest = b""
-
-        def check(self):
-            return None
-
-    def fake_feedback(*args):
-        return SimpleNamespace(
-            position=0.78 if task.demand == pick.PINCH else pick.OPEN,
-            temperature_mos=30,
-            temperature_rotor=30,
-            velocity=0.0,
-            torque=0.0,
-        )
-
-    monkeypatch.setattr(pick.gripper, "command", fake_feedback)
-    task = pick.Transfer(DryArm(), DryCam(), tmp_path)
-    task.run(pick.plan())
-    assert (tmp_path / "dropped.jpg").exists() and (tmp_path / "park.jpg").exists()
-    assert np.allclose(task.arm.q, REST, atol=0.004)
 
 
 def test_recheck_resets_on_stale():

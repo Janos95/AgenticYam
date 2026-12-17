@@ -126,7 +126,11 @@ class Arm:
     def freeze(self, reason):
         from .recovery import hold
 
-        hold(self, reason, reason.startswith("Timing") or reason == "STOP requested")
+        hold(
+            self,
+            reason,
+            reason.startswith("Timing") or reason in ("STOP requested", "Idle timeout"),
+        )
 
     def move(self, start, step, cam, folder):
         print(f"{step.name} starting", flush=True)
@@ -151,7 +155,6 @@ class Arm:
 
 def run():
     kind = sys.argv[1] if len(sys.argv) > 1 else "survey"
-    from .pickup import Transfer, plan
 
     pool = None
     if kind == "agent":
@@ -159,20 +162,22 @@ def run():
         from concurrent.futures import ProcessPoolExecutor
 
         from .gateway import prepare
-        from .live import Live
+        from .live import Live, new_workspace
 
         pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
         steps = pool.submit(prepare).result()
-    elif kind == "pickup":
-        steps = plan()
-    else:
+    elif kind in ("hold", "survey", "stereo"):
         steps = {"hold": survey()[:1], "survey": survey(), "stereo": stereo()}[kind]
-        verify_path(steps, scan=kind != "stereo")
+        verify_path(steps, mode="survey" if kind == "hold" else kind)
+    else:
+        raise SystemExit("Expected agent, survey, hold or stereo")
     if stopped() or not sys.stdin.isatty():
         raise SystemExit("Stop latched, stale panel or no operator console")
-    confirm = kind.upper() if kind in ("pickup", "agent") else "SURVEY"
+    confirm = kind.upper() if kind == "agent" else "SURVEY"
     if input(f"{kind} • Base secure, cell clear and at switch? Type {confirm}: ") != confirm:
         return
+    if kind == "agent":
+        workspace = new_workspace()
     prefer_interactive()
     serial = verify()
     folder = Path("captures") / time.strftime(kind + "-%Y%m%d-%H%M%S")
@@ -183,14 +188,12 @@ def run():
         state = check_idle(bus, True)
         if any(
             read_uint(bus, i, 9) != 8000 or read_uint(bus, i, 10) != 1
-            for i in (range(1, 8) if kind in ("agent", "pickup") else JOINTS)
+            for i in (range(1, 8) if kind == "agent" else JOINTS)
         ):
             raise RuntimeError("Watchdog or mode mismatch")
         q = np.array([state[i].position for i in JOINTS])
         opening = state[7].position
-        known_hand = abs(opening - 0.94) < 0.06 or (
-            kind in ("agent", "pickup") and abs(opening + 1.023) < 0.06
-        )
+        known_hand = abs(opening - 0.94) < 0.06 or (kind == "agent" and abs(opening + 1.023) < 0.06)
         # This supported pose was measured after the last successful return.
         # Validate the entire alignment curve before enable, including the actual wrist roll.
         supported = REST
@@ -199,14 +202,14 @@ def run():
         if max(abs(q - supported)) > 0.015 or not known_hand:
             raise RuntimeError(f"Unexpected rest pose {q}")
         if kind == "agent":
-            verify_path([Step("align", REST, 0.9)], start_q=q, scan=False, pick=True)
+            verify_path([Step("align", REST, 0.9)], start_q=q)
         if stopped():
             raise RuntimeError("Panel not ready")
         (folder / "rest.jpg").write_bytes(cam.latest)
         (folder / "rest.json").write_text(json.dumps(dict(q=q.tolist())))
         arm = Arm(bus, cell, q)
         arm.camera = cam
-        from .recovery import ParkRequested, clear_actions
+        from .recovery import clear_actions
 
         clear_actions()
         gc.collect()
@@ -224,18 +227,9 @@ def run():
                     arm.tick(goal, fraction)
                 transfer = None
                 if kind == "agent":
-                    transfer = Live(arm, cam, folder, pool)
+                    transfer = Live(arm, cam, folder, pool, workspace)
                     arm.transfer = transfer
                     transfer.run(steps)
-                elif kind == "pickup":
-                    transfer = Transfer(arm, cam, folder)
-                    arm.transfer = transfer
-                    try:
-                        transfer.run(steps)
-                    except ParkRequested:
-                        transfer.reversible = False
-                        transfer.nominal = transfer.cursor
-                        transfer.retract(steps, transfer.index)
                 else:
                     begin = REST
                     for step in steps:

@@ -34,7 +34,7 @@ def clear_actions():
 
 def hold(arm, reason, can_recover):
     # No hand-off to a background controller. Continue holding with fresh feedback.
-    from .pickup import clearance
+    from .path import clearance
 
     arm.latched = True
     started = time.monotonic()
