@@ -6,15 +6,15 @@ import numpy as np
 import pytest
 
 from agentic_yam import live, motion
-from agentic_yam.cell import Cell
+from agentic_yam.cell import GMAX, TMAX, Cell
 from agentic_yam.gateway import START, decode, prepare, route
-from agentic_yam.path import DOWN, REST, clearance
+from agentic_yam.path import DOWN, REST, clearance, pose_goal
 
 
 def test_cartesian_limits():
     for cmd in (
         "move nan 74 215",
-        "move -480 70 218",
+        "move -480 70 218",  # Outside the single-command step from START.
         "delta 0 0 101",
         "park now",
         "move -320 74 120",
@@ -26,8 +26,19 @@ def test_cartesian_limits():
     assert np.allclose(decode("move -425 80 225".split(), START), [-0.425, 0.08, 0.225])
     with pytest.raises(ValueError, match="Table"):
         clearance(np.array([-0.32, 0.03, 0.14]), np.eye(3))
+
+
+def test_forward_workspace():
+    p = np.array([-0.51, 0.04, 0.34])
+    for cmd in ("move -565 40 340", "delta -55 0 0"):
+        target = decode(cmd.split(), p)
+        assert np.allclose(target, [-0.565, 0.04, 0.34])
+        assert clearance(target, DOWN) > 0.05
+    for cmd in ("move -600 40 340", "delta -91 0 0", "move -510 11 340", "move -510 40 477"):
+        with pytest.raises(ValueError, match="Workspace"):
+            decode(cmd.split(), p)
     with pytest.raises(ValueError, match="Workspace"):
-        clearance(np.array([-0.51, 0.04, 0.22]), DOWN)
+        clearance(np.array([-0.600, 0.04, 0.34]), DOWN)
 
 
 def test_session_isolation(tmp_path):
@@ -58,6 +69,10 @@ def test_live_loop(monkeypatch, tmp_path):
         "park",
         "open",
         "delta 0 0 101",
+        "move -395 65 240",
+        "move -485 65 240",
+        "move -520 115 202",
+        "move -565 115 202",
         "park",
     ]
     ids = [uuid.uuid4().hex for _ in commands]
@@ -105,7 +120,7 @@ def test_live_loop(monkeypatch, tmp_path):
     )
     task.run(prepare())
     results = [json.loads((workspace / (key + ".json")).read_text()) for key in ids]
-    assert [i for i, r in enumerate(results) if r["error"]] == [4, 6]
+    assert [i for i, r in enumerate(results) if r["error"]] == [4, 6, 10]
     assert results[6]["error"] == "Rejected"
     assert set(results[0]) == {
         "n",
@@ -119,6 +134,9 @@ def test_live_loop(monkeypatch, tmp_path):
     }
     assert results[3]["jaw_rad"] == 0.83
     assert np.allclose(results[3]["tip_mm"], [-305, 65, 240], atol=1)
+    assert np.allclose(results[9]["tip_mm"], [-520, 115, 202], atol=1)
+    assert results[10]["error"] == "Rejected"
+    assert np.allclose(results[10]["tip_mm"], results[9]["tip_mm"], atol=0.1)
     assert not (workspace / "ready").exists()
     assert np.allclose(task.arm.q, REST, atol=0.004)
     assert task.hand is None and task.demand == motion.OPEN
@@ -126,7 +144,17 @@ def test_live_loop(monkeypatch, tmp_path):
 
 def test_return_from_workspace():
     nominal = prepare()[-1].q
-    for point in ([-0.47, 0.09, 0.205], [-0.295, 0.035, 0.395]):
+    for point in ([-0.47, 0.09, 0.205], [-0.295, 0.035, 0.395], [-0.565, 0.012, 0.34]):
         there = route(nominal, [point])
         home = route(there[-1].q, [START], rest=True)
         assert np.allclose(home[-1].q, REST)
+
+
+def test_shoulder_reserve_before_motion():
+    # Reachable by IK, below the live gravity cutoff, but too little control margin.
+    point = [-0.535, 0.115, 0.202]
+    cell = Cell()
+    cell.pose(pose_goal("extended", point, 1).q)
+    assert TMAX[1] - 4.0 < abs(cell.gravity()[1]) < GMAX[1]
+    with pytest.raises(ValueError, match="Gravity compensation"):
+        route(prepare()[-1].q, [point])

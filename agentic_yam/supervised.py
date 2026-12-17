@@ -10,19 +10,15 @@ from pathlib import Path
 import can
 import numpy as np
 from i2rt.motor_drivers.utils import DM_DISABLE, DM_ENABLE, pack_mit, unpack_mit_feedback
-from i2rt.robots.utils import _load_arm_config
 
 from .camera import Camera
-from .cell import Cell
-from .diagnostics import ARM, SCALES, check_idle, read_uint, response, verify
+from .cell import GMAX, HW, TMAX, Cell
+from .diagnostics import SCALES, check_idle, read_uint, response, verify
 from .interlock import PANEL, label, latch, stopped
 from .path import REST, Step, blend, stereo, survey, verify_path
 from .transport import MacBus, prefer_interactive
 
-HW = _load_arm_config(ARM)
 JOINTS = tuple(range(1, 7))
-GMAX = np.array([1.0, 10.0, 9.0, 3.0, 2.0, 1.0])
-TMAX = np.array([4.0, 13.0, 12.0, 4.0, 3.5, 2.5])
 
 
 def exchange(bus, i, data, enabled):
@@ -87,7 +83,7 @@ class Arm:
     def tick(self, target, scale=1.0):
         # Pinned SDK YAM gains and gravity multipliers, zero velocity reference.
         self.cell.pose(self.q)
-        tau = self.cell.d.qfrc_bias[:6] * HW.gravity_comp_factor * scale
+        tau = self.cell.gravity() * scale
         if not np.all(np.isfinite(tau)) or np.any(abs(tau) > GMAX):
             raise RuntimeError("Gravity estimate invalid")
         target = np.clip(target, *self.cell.limits.T)

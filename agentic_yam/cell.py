@@ -6,12 +6,17 @@ from pathlib import Path
 import mujoco as mj
 import numpy as np
 from i2rt.robots.get_robot import combine_arm_and_gripper_xml
+from i2rt.robots.utils import _load_arm_config
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from .camera import still
 from .diagnostics import ARM, HAND, check_idle
 from .transport import MacBus
+
+HW = _load_arm_config(ARM)
+GMAX = np.array([1.0, 10.0, 9.0, 3.0, 2.0, 1.0])
+TMAX = np.array([4.0, 13.0, 12.0, 4.0, 3.5, 2.5])
 
 
 class Cell:
@@ -26,6 +31,10 @@ class Cell:
         mj.mj_forward(self.m, self.d)
         site = self.d.site("grasp_site")
         return site.xpos.copy(), site.xmat.copy().reshape(3, 3)
+
+    def gravity(self):
+        """Gravity compensation in Nm for the last pose, using the live controller gains."""
+        return self.d.qfrc_bias[:6] * HW.gravity_comp_factor
 
     def ik(self, start, p, R):
         def err(q):

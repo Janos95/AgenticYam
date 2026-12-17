@@ -5,7 +5,7 @@ import math
 import numpy as np
 
 from .cell import Cell
-from .path import REST, VIEW1, Step, pose_goal, verify_path
+from .path import MIN_X, REST, VIEW1, Step, pose_goal, verify_path
 
 START = np.array([-0.345, 0.074, 0.247])
 
@@ -64,7 +64,7 @@ def decode(cmd, p):
     if op == "delta":
         target += p
     x, y, z = target
-    if not (-0.470 <= x <= -0.275 and 0.012 <= y <= 0.115 and 0.202 <= z <= 0.476):
+    if not (MIN_X < x <= -0.275 and 0.012 <= y <= 0.115 and 0.202 <= z <= 0.476):
         raise ValueError("Workspace limit")
     if np.linalg.norm(target - p) > 0.100000001:
         raise ValueError("Step limit")

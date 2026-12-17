@@ -5,7 +5,14 @@ from dataclasses import dataclass
 import mujoco as mj
 import numpy as np
 
-from .cell import Cell
+from .cell import GMAX, TMAX, Cell
+
+# Forward is negative X. Keep the outer bench boundary independent of arm reach.
+MIN_X = -0.600
+# Shoulder feedback exceeded modeled compensation by about 3.95 Nm in prior runs.
+# Reserve 4 Nm for control effort while planning. Live trip thresholds stay unchanged.
+PLAN_GMAX = GMAX.copy()
+PLAN_GMAX[1] = min(GMAX[1], TMAX[1] - 4.0)
 
 REST = np.array([3.0695, 0.0, 0.0, -0.0891, -0.0006, -0.0269])
 VIEW1 = np.array([3.04, 0.32, 0.39, -0.15, 0.0, 0.0])
@@ -38,7 +45,7 @@ def blend(u):
 
 def clearance(p, R):
     """Fixed bench envelope and conservative gripper, wrist and camera heights."""
-    if not (-0.477 < p[0] < -0.2 and -0.04 < p[1] < 0.167 and 0.12 < p[2] < 0.505):
+    if not (MIN_X < p[0] < -0.2 and -0.04 < p[1] < 0.167 and 0.12 < p[2] < 0.505):
         raise ValueError("Workspace limit")
     low = min(
         p[2] + R[2] @ off - radius
@@ -82,8 +89,12 @@ def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=F
                 raise ValueError(f"Outside survey bounds at {p}")
             if mode == "stereo" and (p[0] < -0.365 or abs(p[1]) > 0.16):
                 raise ValueError(f"Outside stereo bounds: {p}")
-            if not (-0.60 < p[0] < -0.20 and -0.06 < p[1] < 0.29 and 0.13 < p[2] < 0.49):
+            if not (0.13 < p[2] < 0.49):
                 raise ValueError(f"Workspace {p}")
+            # Use the same bench limits as live tracking and recovery.
+            low = min(low, clearance(p, R))
+            if mode == "agent" and not np.all(np.abs(c.gravity()) <= PLAN_GMAX):
+                raise ValueError("Gravity compensation limit")
             v = np.linalg.norm(last - p) * n / step.seconds
             vmax = max(vmax, v)
             if v > 0.105:
@@ -96,7 +107,6 @@ def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=F
                     separation = min(separation, dist)
                     if dist < 0.004:
                         raise ValueError(f"Self clearance {a}/{b} {dist:.4f}")
-            low = min(low, clearance(p, R))
             count += 1
         if not quiet:
             print(step.name, "tip mm", np.round(p * 1000, 1))
