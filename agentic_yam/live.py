@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from .camera import TOOLS
-from .gateway import START, decode, route
+from .gateway import START, decode, roll_degrees, route
 from .interlock import label
 from .motion import OPEN, PINCH, Motion
 from .recovery import ParkRequested
@@ -35,8 +35,8 @@ class Live(Motion):
     def position(self):
         return self.arm.cell.pose(self.arm.q)[0]
 
-    def paths(self, points, rest=False):
-        work = self.pool.submit(route, self.nominal, points, rest)
+    def paths(self, points, rest=False, roll=None):
+        work = self.pool.submit(route, self.nominal, points, rest, roll)
         while not work.done():
             self.tick(self.nominal)
         return work.result()
@@ -45,14 +45,26 @@ class Live(Motion):
         for s in steps:
             self.follow(s)
 
+    def hand_is_open(self):
+        return (
+            self.reversible
+            and self.demand == OPEN
+            and self.hand is not None
+            and abs(self.hand.position - OPEN) <= 0.23
+        )
+
     def move_request(self, cmd):
         target = decode(cmd, self.position())
         op = cmd[0]
         if op == "park":
-            if not self.reversible or abs(self.hand.position - OPEN) > 0.23:
+            if not self.hand_is_open():
                 raise ValueError("Park unavailable")
             return True
-        if op == "close":
+        if op == "roll":
+            if not self.hand_is_open():
+                raise ValueError("Roll unavailable")
+            self.drive(self.paths([], roll=target))
+        elif op == "close":
             if self.demand != OPEN:
                 raise ValueError("Already closed")
             self.reversible = False
@@ -73,14 +85,16 @@ class Live(Motion):
 
     def park(self):
         # Parking must never manipulate an object or infer a destination.
-        if not self.reversible or self.hand is None or abs(self.hand.position - OPEN) > 0.23:
+        if not self.hand_is_open():
             self.arm.freeze("Park unavailable")
             return
         self.reversible = False
         label("Returning to rest")
-        self.drive(self.paths([START]))
-        self.end_hand()
-        self.drive(self.paths([], rest=True))
+        # Validate the complete return before departing. Unwind at START with the jaws open.
+        for s in self.paths([START], rest=True):
+            if s.name == "back":
+                self.end_hand()
+            self.follow(s)
 
     def report(self, key, cmd, error=None):
         self.seq += 1
@@ -92,6 +106,7 @@ class Live(Motion):
             tip_mm=(p * 1000).round(2).tolist(),
             q=self.arm.q.round(4).tolist(),
             tilt_deg=round(float(np.degrees(np.arcsin(R[2, 2]))), 2),
+            roll_deg=round(roll_degrees(R), 2),
             jaw_rad=round(self.hand.position, 4) if self.hand else None,
             error=error,
             image="view.jpg",

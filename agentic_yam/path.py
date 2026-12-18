@@ -60,6 +60,18 @@ def clearance(p, R):
     return low
 
 
+def _arm_separation(c, *, fingers_only=False):
+    # Skip adjacent links and fixed overlaps in the SDK model. Geoms 7 and 8 are the tips.
+    minimum = 0.03
+    for a in range(6):
+        for b in range(7 if fingers_only else a + 2, 9):
+            dist = mj.mj_geomDistance(c.m, c.d, a, b, 0.03, None)
+            if not np.isfinite(dist) or dist < 0.004:
+                raise ValueError(f"Self clearance {a}/{b} {dist:.4f}")
+            minimum = min(minimum, dist)
+    return minimum
+
+
 def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=False):
     if mode not in ("agent", "survey", "stereo"):
         raise ValueError("Unknown mode")
@@ -76,6 +88,7 @@ def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=F
             raise ValueError(f"Fast joint step {step.name}")
         n = int(np.ceil(step.seconds * 100))
         last = c.pose(start)[0]
+        pivot = last if step.name == "roll" else None
         for i in range(n + 1):
             q = start + (step.q - start) * blend(i / n)
             p, R = c.pose(q)
@@ -93,6 +106,8 @@ def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=F
                 raise ValueError(f"Workspace {p}")
             # Use the same bench limits as live tracking and recovery.
             low = min(low, clearance(p, R))
+            if pivot is not None and np.linalg.norm(p - pivot) > 0.00025:
+                raise ValueError("Roll moved fingertip midpoint")
             if mode == "agent" and not np.all(np.abs(c.gravity()) <= PLAN_GMAX):
                 raise ValueError("Gravity compensation limit")
             v = np.linalg.norm(last - p) * n / step.seconds
@@ -100,13 +115,11 @@ def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=F
             if v > 0.105:
                 raise ValueError(f"Fast tip at {step.name}: {v:.3f} m/s")
             last = p
-            # Exclude adjacent links, finger mechanism and fixed base/link1 overlap in SDK CAD.
-            for a in range(6):
-                for b in range(a + 2, 9):
-                    dist = mj.mj_geomDistance(c.m, c.d, a, b, 0.03, None)
-                    separation = min(separation, dist)
-                    if dist < 0.004:
-                        raise ValueError(f"Self clearance {a}/{b} {dist:.4f}")
+            separation = min(separation, _arm_separation(c))
+            # The default model pose has closed fingers. Check both fully spread tips too.
+            if mode == "agent":
+                c.pose(q, width=2 * c.m.jnt_range[6, 1])
+                separation = min(separation, _arm_separation(c, fingers_only=True))
             count += 1
         if not quiet:
             print(step.name, "tip mm", np.round(p * 1000, 1))
