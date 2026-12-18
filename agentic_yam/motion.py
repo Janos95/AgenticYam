@@ -27,13 +27,12 @@ class Motion:
         self.reversible = False
         self.cursor = REST
         self.last_frame = 0.0
-        self.n = 0
         self.log = []
         self.effort = 0.0
 
     def save(self):
         (self.folder / "timing.json").write_text(json.dumps(self.log))
-        for n, frame in self.frames:
+        for n, frame in enumerate(self.frames):
             (self.folder / f"{n:05}.jpg").write_bytes(frame)
 
     def clock(self):
@@ -76,12 +75,10 @@ class Motion:
             a.freeze(str(exc))
         if now - self.last_frame > 0.14:
             self.last_frame = now
-            self.log.append(
-                [self.n, now, *p, *a.q, self.hand.position if self.hand else None, self.effort]
-            )
+            jaw = self.hand.position if self.hand else None
+            self.log.append([len(self.log), now, *p, *a.q, jaw, self.effort])
             if len(self.frames) < 1450:
-                self.frames.append((self.n, self.cam.latest))
-            self.n += 1
+                self.frames.append(self.cam.latest)
 
     def record(self, name):
         a = self.arm

@@ -8,14 +8,14 @@ from pathlib import Path
 
 def render(root, speed):
     rows = json.loads((root / "timing.json").read_text())
+    frames = sorted(root.glob("[0-9]" * 5 + ".jpg"))
     with (root / "replay.ffconcat").open("w") as timeline:
-        for j, row in enumerate(rows):
-            frame = root / f"{row[0]:05d}.jpg"
-            if not frame.is_file():
-                raise ValueError(f"Recording incomplete at {frame.name}")
+        for j, frame in enumerate(frames):
+            if j >= len(rows) or int(frame.stem) != rows[j][0]:
+                raise ValueError(f"Frame sequence disagrees with timing at {frame.name}")
             print(f"file '{frame.name}'\noption framerate 1000", file=timeline)
-            if j + 1 < len(rows):
-                print(f"duration {(rows[j + 1][1] - row[1]) / speed:.6f}", file=timeline)
+            if j + 1 < len(frames):
+                print(f"duration {(rows[j + 1][1] - rows[j][1]) / speed:.6f}", file=timeline)
     video = root / f"wrist-{speed}x.mp4"
     filters = (
         "crop=1584:900:168:120,scale=1264:720,setsar=1,fps=30,format=yuv420p,"
@@ -50,7 +50,7 @@ def render(root, speed):
         cwd=root,
         check=True,
     )
-    print(video)
+    print(f"{video} ({len(frames)} frames from {len(rows)} timing samples)")
 
 
 if __name__ == "__main__":

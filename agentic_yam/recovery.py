@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import gripper
+from . import gripper, motion
 from .interlock import PANEL, label, latch, stopped
 
 
@@ -67,7 +67,7 @@ def hold(arm, reason, can_recover):
                     np.clip(1.5 * (jaw_ref.position - transfer.hand.position), -0.2, 0.2)
                 )
                 if (
-                    transfer.demand == 0.943
+                    transfer.demand == motion.PINCH
                     and transfer.effort > 0.15
                     and abs(jaw_ref.velocity) < 0.08
                     and jaw_ref.torque > 0.12
