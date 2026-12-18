@@ -107,7 +107,7 @@ int main(int argc, char **argv) {
         actions.hidden = YES;
         ParkButton *park = [[ParkButton alloc] initWithFrame:NSMakeRect(6, 3, 176, 40)];
         park.bezelStyle = NSBezelStyleRounded;
-        park.title = @"Park";
+        park.title = @"Open & Park";
         park.enabled = NO;
         [actions addSubview:park];
         ParkButton *resume = [[ParkButton alloc] initWithFrame:NSMakeRect(182, 3, 176, 40)];
@@ -178,7 +178,7 @@ int main(int argc, char **argv) {
                                            park.confirmUntil = 0;
                                        BOOL confirm =
                                            park.confirmUntil > NSProcessInfo.processInfo.systemUptime;
-                                       park.title = confirm ? @"Confirm Park" : @"Park";
+                                       park.title = confirm ? @"Confirm Open & Park" : @"Open & Park";
                                        actions.hidden = !(canResume || canPark);
                                        static BOOL wasLatched = NO;
                                        if (latched != wasLatched) {

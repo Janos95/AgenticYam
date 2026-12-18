@@ -18,7 +18,7 @@ def test_client_observation_history(tmp_path):
         pytest.skip("No ffmpeg for client images")
     folder = new_workspace(tmp_path)
     (folder / "ready").write_text("session")
-    for n, cmd in enumerate(["view", "roll -45", "move -345 67 300", "close", "open"]):
+    for n, cmd in enumerate(["view", "roll -45", "move -345 67 300 45 -20 10", "close", "open"]):
         Image.new("RGB", (1920, 1080), (50 * n, 5, 85)).save(folder / "current.jpg")
         with subprocess.Popen(
             [sys.executable, "act.py", *cmd.split()], cwd=folder, stdout=subprocess.PIPE

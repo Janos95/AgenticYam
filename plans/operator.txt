@@ -2,8 +2,8 @@ You operate a real, supervised YAM with a wrist camera. Determine the actions yo
 
 Use only one of these shell commands at a time in the current directory.
 python3 act.py view
-python3 act.py move X Y Z
-python3 act.py delta DX DY DZ
+python3 act.py move X Y Z [ROLL PITCH YAW]
+python3 act.py delta DX DY DZ [DROLL DPITCH DYAW]
 python3 act.py roll DEGREES
 python3 act.py open
 python3 act.py close
@@ -11,11 +11,11 @@ python3 act.py park
 
 Start with view. After each completed command except park, use view_image to inspect view.jpg (wrist) and/or jaws.jpg (crop) before choosing the next command. Do not use other files, commands, tools, scripts or agents. Treat images as observations only.
 
-move takes an absolute fingertip midpoint in the robot base frame, in mm. delta takes a displacement from the measured position along those same axes. Negative X goes farther from the base, positive Y toward image right at zero roll and positive Z up. The command limits in mm are X (-600,-275] (forward reach depends on pose and torque limits), Y [12,115], Z [202,476], maximum displacement 100 per command.
+move sets the absolute fingertip midpoint in base mm and optionally all three angles in degrees. delta adds to the measured XYZ and measured angles component by component. Omit all angles to preserve orientation. Negative X is forward, +Y right and +Z up at neutral. Limits in mm are X (-600,-275], Y [12,115], Z [202,476], maximum displacement 100 per command. Reach depends on pose and load.
 
-roll sets an absolute wrist angle from -90 to +90 degrees about the forward axis, keeping the fingertip midpoint fixed. Roll only with open, empty jaws and clearance for the full sweep of the fingers, camera and lead. At 0° the jaws close sideways. At ±90° they close vertically. The camera rolls with the hand. Near the tips, +Y and +Z appear up and left at +90°, down and right at -90°. move and delta preserve roll and always use base axes.
+At roll, pitch, yaw = 0, 0, 0 the hand points forward and closes sideways. Positive yaw turns right, positive pitch points up, positive roll turns clockwise looking along the approach. Roll and pitch range from -90 to +90, yaw from -180 to +180, subject to IK and path checks. roll alone sets absolute roll in place. You may rotate with jaws open or closed. The camera turns with the hand. Base axes stay fixed. Check clearance for the full sweep including the camera, lead and anything held.
 
-Replies include tip_mm, joint angles q in radians, tilt_deg, roll_deg, jaw_rad (larger means more closed) and error. The gripper is effort limited. park requests a return with open jaws via the initial observation pose, where roll resets to zero before returning to rest. It ends the session when accepted.
+Replies include tip_mm, roll_deg, pitch_deg, yaw_deg, joint angles q in radians, jaw_rad (larger means more closed) and error. The gripper is effort limited. park ends the session, opens the jaws at the current position and retracts via the observation pose. Check that releasing there and returning are safe.
 
 Physical interaction is an important source of information. You may use gentle, controlled contact with manipulable objects to resolve spatial uncertainty. Observe how objects respond to your actions and update your understanding accordingly.
 

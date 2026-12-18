@@ -8,10 +8,8 @@ import time
 import uuid
 from pathlib import Path
 
-import numpy as np
-
 from .camera import TOOLS
-from .gateway import START, decode, roll_degrees, route
+from .gateway import START, decode, route, rpy_degrees
 from .interlock import label
 from .motion import OPEN, PINCH, Motion
 from .recovery import ParkRequested
@@ -32,9 +30,6 @@ class Live(Motion):
         self.seq = 0
         self.session = uuid.uuid4().hex
 
-    def position(self):
-        return self.arm.cell.pose(self.arm.q)[0]
-
     def paths(self, points, rest=False, roll=None):
         work = self.pool.submit(route, self.nominal, points, rest, roll)
         while not work.done():
@@ -47,22 +42,17 @@ class Live(Motion):
 
     def hand_is_open(self):
         return (
-            self.reversible
-            and self.demand == OPEN
-            and self.hand is not None
-            and abs(self.hand.position - OPEN) <= 0.23
+            self.demand == OPEN and self.hand is not None and abs(self.hand.position - OPEN) <= 0.23
         )
 
     def move_request(self, cmd):
-        target = decode(cmd, self.position())
+        target = decode(cmd, *self.arm.cell.pose(self.arm.q))
         op = cmd[0]
         if op == "park":
-            if not self.hand_is_open():
+            if not self.reversible or self.hand is None:
                 raise ValueError("Park unavailable")
-            return True
+            return self.paths([START], rest=True)
         if op == "roll":
-            if not self.hand_is_open():
-                raise ValueError("Roll unavailable")
             self.drive(self.paths([], roll=target))
         elif op == "close":
             if self.demand != OPEN:
@@ -72,26 +62,30 @@ class Live(Motion):
             self.wait(3.75)
             if self.hand.position >= 0.916:
                 self.demand = min(self.hand.position, 0.942)
-        elif op == "open":
-            self.reversible = False
-            self.demand = OPEN
-            self.wait(2.9)
-            if abs(self.hand.position - OPEN) > 0.23:
-                self.arm.freeze("Opening obstruction")
             self.reversible = True
+        elif op == "open":
+            self.open_jaws()
         elif target is not None:
             self.drive(self.paths([target]))
-        return False
+        return None
 
-    def park(self):
-        # Parking must never manipulate an object or infer a destination.
+    def open_jaws(self):
+        self.reversible = False
+        self.demand = OPEN
+        self.wait(2.9)
+        if self.hand is None or not abs(self.hand.position - OPEN) <= 0.23:
+            self.arm.freeze("Opening obstruction")
+            raise RuntimeError("Opening obstruction")
+        self.reversible = True
+
+    def park(self, steps):
+        # Only an explicit park reaches here, after the whole return path passed validation.
         if not self.hand_is_open():
-            self.arm.freeze("Park unavailable")
-            return
+            label("Opening before park")
+            self.open_jaws()
         self.reversible = False
         label("Returning to rest")
-        # Validate the complete return before departing. Unwind at START with the jaws open.
-        for s in self.paths([START], rest=True):
+        for s in steps:
             if s.name == "back":
                 self.end_hand()
             self.follow(s)
@@ -100,13 +94,16 @@ class Live(Motion):
         self.seq += 1
         name = f"action-{self.seq:03}"
         p, R = self.record(name)
+        roll, pitch, yaw = rpy_degrees(R).round(2).tolist()
         data = dict(
             n=self.seq,
             action=cmd,
             tip_mm=(p * 1000).round(2).tolist(),
             q=self.arm.q.round(4).tolist(),
-            tilt_deg=round(float(np.degrees(np.arcsin(R[2, 2]))), 2),
-            roll_deg=round(roll_degrees(R), 2),
+            tilt_deg=pitch,
+            roll_deg=roll,
+            pitch_deg=pitch,
+            yaw_deg=yaw,
             jaw_rad=round(self.hand.position, 4) if self.hand else None,
             error=error,
             image="view.jpg",
@@ -162,17 +159,19 @@ class Live(Motion):
                     continue
                 error = None
                 try:
-                    done = self.move_request(cmd)
+                    park_steps = self.move_request(cmd)
                 except ValueError as exc:
-                    done = False
+                    park_steps = None
                     error = "Rejected"
                     print("Rejected:", exc, flush=True)
                 self.report(key, cmd, error)
                 last = self.clock()
-                if done:
+                if park_steps:
                     break
         except ParkRequested:
             self.nominal = self.cursor.copy()
+            self.reversible = False
+            park_steps = self.paths([START], rest=True)
         finally:
             ready.unlink(missing_ok=True)
-        self.park()
+        self.park(park_steps)

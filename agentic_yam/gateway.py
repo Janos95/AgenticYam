@@ -10,12 +10,17 @@ from .path import DOWN, MIN_X, REST, VIEW1, Step, pose_goal, verify_path
 
 START = np.array([-0.345, 0.074, 0.247])
 MAX_ROLL = 90.0
+ANGLE_LIMITS = np.array([MAX_ROLL, 90.0, 180.0])
+
+
+def rpy_degrees(R):
+    """Base heading, elevation and axial twist, returned in roll/pitch/yaw order."""
+    angles = Rotation.from_matrix(R @ DOWN.T).as_euler("xyz", degrees=True, suppress_warnings=True)
+    return angles * [-1, 1, -1]
 
 
 def roll_degrees(R):
-    """Jaw axis in the neutral tool's transverse plane. Positive turns +Y toward -Z."""
-    axis = DOWN.T @ R[:, 0]
-    return math.degrees(math.atan2(axis[1], axis[0]))
+    return float(rpy_degrees(R)[0])
 
 
 def checked_roll(degrees):
@@ -24,8 +29,12 @@ def checked_roll(degrees):
     return degrees
 
 
-def orientation(degrees):
-    return DOWN @ Rotation.from_euler("z", checked_roll(degrees), degrees=True).as_matrix()
+def orientation(roll, pitch=0.0, yaw=0.0):
+    """From neutral, yaw toward +Y, pitch up, then roll about the new forward axis."""
+    checked_roll(roll)
+    if not (-90 <= pitch <= 90 and -180 <= yaw <= 180):
+        raise ValueError("Pitch or yaw limit")
+    return Rotation.from_euler("xyz", [-roll, pitch, -yaw], degrees=True).as_matrix() @ DOWN
 
 
 def prepare():
@@ -37,47 +46,76 @@ def prepare():
     return steps
 
 
+def _segment(cell, q, start, end, name, depth=0):
+    """Refine the joint interpolation where a change of approach bends the tip path."""
+    step = pose_goal(name, end[:3], 1, wait=0.10, R=orientation(*end[3:]), seed=q, cell=cell)
+    length = np.linalg.norm(end[:3] - start[:3])
+    if np.max(abs(end[4:] - start[4:])) > 1e-6:
+        mid = (start + end) / 2
+        pm, rm = cell.pose((step.q + q) / 2)
+        error = Rotation.from_matrix(rm @ orientation(*mid[3:]).T).magnitude()
+        if np.linalg.norm(pm - mid[:3]) > 0.00018 or error > math.radians(0.25):
+            if depth >= 5:
+                raise ValueError("Unstable pose interpolation")
+            first = _segment(cell, q, start, mid, name, depth + 1)
+            return first + _segment(cell, first[-1].q, mid, end, name, depth + 1)
+    step.seconds = max(0.35, 1.875 * np.max(abs(step.q - q)) / 0.235, 1.875 * length / 0.032)
+    return [step]
+
+
+def _line(cell, current, start, end, name):
+    # Follow the specified RPY branch, so opposite rolls pass through neutral.
+    diff = end - start
+    n = max(
+        1,
+        math.ceil(np.linalg.norm(diff[:3]) / 0.067),
+        math.ceil(abs(diff[3]) / MAX_ROLL - 1e-7),
+        math.ceil(np.max(abs(diff[4:])) / 8.0 - 1e-7),
+    )
+    legs = []
+    for goal in np.linspace(start, end, n + 1)[1:]:
+        legs.extend(_segment(cell, current, start, goal, name))
+        current = legs[-1].q
+        start = goal
+    return legs
+
+
 def route(nominal, waypoints, rest=False, roll=None):
-    """Run IK and dense checks in a separate process while the arm continues to hold."""
+    """Solve and check the whole action in the planner process before motion."""
     if roll is not None and (len(waypoints) or rest):
         raise ValueError("Roll is a separate action")
     c = Cell()
     current = nominal.copy()
-    # Derive the angle from the actual path cursor, including a stop partway through a roll.
-    angle = roll_degrees(c.pose(current)[1])
-    if abs(angle) > MAX_ROLL + 0.1:
+    p, R = c.pose(current)
+    angles = rpy_degrees(R)
+    if abs(angles[0]) > MAX_ROLL + 0.1 and not rest:
         raise ValueError("Unexpected wrist orientation")
-    angle = float(np.clip(angle, -MAX_ROLL, MAX_ROLL))
-    R = orientation(angle)
+    # Tiny IK residuals can otherwise turn a nominal 90 into 90.0000000001.
+    start = np.r_[p, np.clip(angles, -ANGLE_LIMITS, ANGLE_LIMITS)]
     legs = []
     for dest in waypoints:
-        p, _ = c.pose(current)
         dest = np.asarray(dest, dtype=float)
-        length = np.linalg.norm(dest - p)
-        n = max(1, math.ceil(length / 0.067))
-        for goal in np.linspace(p, dest, n + 1)[1:]:
-            s = pose_goal("go", goal, 1.5, wait=0.10, R=R, seed=current)
-            s.seconds = max(
-                0.98,
-                1.875 * np.max(abs(s.q - current)) / 0.235,
-                1.875 * (length / n) / 0.032,
-            )
-            current = s.q
-            legs.append(s)
+        if dest.shape not in ((3,), (6,)) or not np.isfinite(dest).all():
+            raise ValueError("Invalid pose")
+        end = np.r_[dest, start[3:]] if dest.size == 3 else dest.copy()
+        if rest:
+            # Blend back to horizontal during retraction. Preserve roll until START.
+            end[4:] = 0
+        orientation(*end[3:])
+        stationary = np.linalg.norm(end[:3] - start[:3]) < 1e-6
+        legs.extend(_line(c, current, start, end, "orient" if stationary else "go"))
+        current = legs[-1].q
+        start = end
     if rest:
         if np.linalg.norm(c.pose(current)[0] - START) > 0.0002:
             raise ValueError("Return via observation pose before parking")
-        if abs(angle) > 0.01:
+        if abs(start[3]) > 0.01:
             roll = 0.0
     if roll is not None:
-        pivot = c.pose(current)[0]
-        # Split large turns through neutral to avoid ambiguous 180-degree IK solutions.
-        targets = [0.0, roll] if abs(roll - angle) > MAX_ROLL + 1e-6 else [roll]
-        for target in targets:
-            s = pose_goal("roll", pivot, 1.5, wait=0.10, R=orientation(target), seed=current)
-            s.seconds = max(0.98, 1.875 * np.max(abs(s.q - current)) / 0.235)
-            current = s.q
-            legs.append(s)
+        end = start.copy()
+        end[3] = checked_roll(roll)
+        legs.extend(_line(c, current, start, end, "roll"))
+        current = legs[-1].q
     if legs:
         legs[-1].wait = 1.35
     if rest:
@@ -89,25 +127,42 @@ def route(nominal, waypoints, rest=False, roll=None):
         )
     if not legs:
         raise ValueError("No route")
+    if not rest and sum(s.seconds + s.wait for s in legs) > 60:
+        raise ValueError("Motion too long for client timeout")
     verify_path(legs, start_q=nominal, require_rest=rest, quiet=True)
+    if not rest and np.max(abs(start[4:])) > 0.01:
+        # A valid endpoint alone does not imply we can retract from a tilted pose.
+        route(current, [START], rest=True)
     return legs
 
 
-def decode(cmd, p):
-    """Map one tool request to a target. No task state influences the action."""
+def decode(cmd, p, R=None):
+    """XYZ is in metres internally. Optional trailing angles are in degrees."""
     op, *args = cmd
     if op in ("open", "close", "park", "view") and not args:
         return None
     if op == "roll" and len(args) == 1:
         return checked_roll(float(args[0]))
-    if op not in ("move", "delta") or len(args) != 3:
+    if op not in ("move", "delta") or len(args) not in (3, 6):
         raise ValueError("Unknown operation")
-    target = np.array([float(a) for a in args]) / 1000
+    target = np.array([float(a) for a in args])
+    if not np.isfinite(target).all():
+        raise ValueError("Nonfinite command")
+    xyz = target[:3]
+    xyz /= 1000
     if op == "delta":
-        target += p
-    x, y, z = target
+        xyz += p
+        if target.size == 6:
+            if R is None:
+                raise ValueError("Missing measured orientation")
+            target[3:] += rpy_degrees(R)
+            if np.all(np.abs(target[3:]) <= ANGLE_LIMITS + 1e-7):
+                target[3:] = np.clip(target[3:], -ANGLE_LIMITS, ANGLE_LIMITS)
+    if target.size == 6:
+        orientation(*target[3:])
+    x, y, z = xyz
     if not (MIN_X < x <= -0.275 and 0.012 <= y <= 0.115 and 0.202 <= z <= 0.476):
         raise ValueError("Workspace limit")
-    if np.linalg.norm(target - p) > 0.100000001:
+    if np.linalg.norm(xyz - p) > 0.100000001:
         raise ValueError("Step limit")
     return target

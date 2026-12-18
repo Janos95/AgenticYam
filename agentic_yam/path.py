@@ -88,7 +88,7 @@ def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=F
             raise ValueError(f"Fast joint step {step.name}")
         n = int(np.ceil(step.seconds * 100))
         last = c.pose(start)[0]
-        pivot = last if step.name == "roll" else None
+        pivot = last if step.name in ("roll", "orient") else None
         for i in range(n + 1):
             q = start + (step.q - start) * blend(i / n)
             p, R = c.pose(q)
@@ -137,9 +137,9 @@ if __name__ == "__main__":
     verify_path(survey(), mode="survey")
 
 
-def pose_goal(name, p, seconds, wait=0.75, R=DOWN, seed=None):
+def pose_goal(name, p, seconds, wait=0.75, R=DOWN, seed=None, cell=None):
     """Absolute tip pose in base coordinates. IK failure never returns a partial goal."""
-    c = Cell()
+    c = cell if cell is not None else Cell()
     if seed is None:
         seed = [2.86, 1.18, 0.54, 0.64, -0.28, 0.0]
     q, error = c.ik(seed, p, R)

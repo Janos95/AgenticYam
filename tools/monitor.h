@@ -161,7 +161,7 @@ static NSArray *readPhotos(void) {
         NSString *key = entry[@"id"];
         NSArray *cmd = entry[@"cmd"];
         if (![key isKindOfClass:NSString.class] || key.length != 32 || [key containsString:@"/"] ||
-            ![cmd isKindOfClass:NSArray.class] || !cmd.count || cmd.count > 4)
+            ![cmd isKindOfClass:NSArray.class] || !cmd.count || cmd.count > 7)
             continue;
         BOOL valid = YES;
         for (id arg in cmd)
@@ -170,6 +170,11 @@ static NSArray *readPhotos(void) {
         if (!valid)
             continue;
         NSString *name = [cmd componentsJoinedByString:@" "];
+        if (cmd.count == 7) {
+            NSString *xyz = [[cmd subarrayWithRange:NSMakeRange(0, 4)] componentsJoinedByString:@" "];
+            NSString *rpy = [[cmd subarrayWithRange:NSMakeRange(4, 3)] componentsJoinedByString:@"° "];
+            name = [NSString stringWithFormat:@"%@\n%@°", xyz, rpy];
+        }
         NSString *stem = [base stringByAppendingPathComponent:key];
         NSString *state = entry[@"state"];
         BOOL pending = [state isEqual:@"pending"];
@@ -214,6 +219,11 @@ static void watchPhotos(NSArray<Observation *> *tiles) {
                                                         accessibilityDescription:@"In progress"]
                                             : nil);
                 t.caption.stringValue = r[@"label"] ?: @"";
+                BOOL pose = [t.caption.stringValue containsString:@"\n"];
+                CGFloat w = t.bounds.size.width;
+                t.caption.maximumNumberOfLines = pose ? 2 : 1;
+                t.caption.frame = NSMakeRect(0, 0, w, pose ? 29 : 16);
+                t.thumb.frame = NSMakeRect(0, pose ? 31 : 22, w, pose ? 60 : w * 9 / 16);
                 t.caption.textColor =
                     [r[@"rejected"] boolValue]
                         ? NSColor.systemRedColor

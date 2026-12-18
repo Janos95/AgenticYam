@@ -7,7 +7,15 @@ import pytest
 
 from agentic_yam import live, motion
 from agentic_yam.cell import GMAX, TMAX, Cell
-from agentic_yam.gateway import START, decode, prepare, roll_degrees, route
+from agentic_yam.gateway import (
+    START,
+    decode,
+    orientation,
+    prepare,
+    roll_degrees,
+    route,
+    rpy_degrees,
+)
 from agentic_yam.path import DOWN, REST, Step, clearance, pose_goal, verify_path
 
 
@@ -25,6 +33,12 @@ def test_cartesian_limits():
         "roll inf",
         "roll 90.1",
         "roll -91",
+        "move -340 60 220 15 0",
+        "move -340 60 220 91 0 0",
+        "move -340 60 220 0 -95 0",
+        "move -340 60 220 0 0 181",
+        "move -340 60 220 0 nan 0",
+        "move -340 60 220 0 0 inf",
     ):
         with pytest.raises(ValueError):
             decode(cmd.split(), START)
@@ -45,6 +59,41 @@ def test_forward_workspace():
             decode(cmd.split(), p)
     with pytest.raises(ValueError, match="Workspace"):
         clearance(np.array([-0.600, 0.04, 0.34]), DOWN)
+
+
+def test_pose_convention():
+    assert np.allclose(orientation(0), DOWN)
+    assert np.allclose(orientation(0, -90, 0)[:, 2], [0, 0, -1])
+    assert np.allclose(orientation(0, 0, 90)[:, 2], [0, 1, 0])
+    assert np.allclose(orientation(90)[:, 0], [0, 0, -1])
+    for angles in ((-45, 12, 20), (90, -60, -15), (0, -90, 10)):
+        R = orientation(*angles)
+        assert np.allclose(orientation(*rpy_degrees(R)), R)
+    R = orientation(25, -30, 10)
+    goal = decode("delta -15 0 10 -5 10 -20".split(), START, R)
+    assert np.allclose(goal, [-0.36, 0.074, 0.257, 20, -20, -10])
+    assert np.allclose(decode("move -360 74 257 20 -20 -10".split(), START, R), goal)
+    with pytest.raises(ValueError):
+        decode("delta 0 0 0 80 0 0".split(), START, R)
+    with pytest.raises(ValueError):
+        decode("move -455 74 247 20 -20 -10".split(), START, R)
+
+
+def test_pitch_yaw_pivot_and_interrupted_park():
+    c = Cell()
+    q = prepare()[-1].q
+    turn = route(q, [np.r_[START, 25, -30, 12]])
+    for s in turn:
+        p, R = c.pose(s.q)
+        assert np.linalg.norm(p - START) < 0.00015
+    assert np.allclose(rpy_degrees(R), [25, -30, 12], atol=0.01)
+    next_q = route(s.q, [], roll=-15)[-1].q
+    assert np.allclose(rpy_degrees(c.pose(next_q)[1]), [-15, -30, 12], atol=0.01)
+    mid = len(turn) // 2
+    cursor = (turn[mid].q + turn[mid - 1].q) / 2
+    park = route(cursor, [START], rest=True)
+    assert np.allclose(c.pose(park[-3].q)[1], DOWN, atol=0.001)
+    assert np.allclose(park[-1].q, REST)
 
 
 def test_session_isolation(tmp_path):
@@ -122,7 +171,7 @@ def test_live_loop(monkeypatch, tmp_path):
         "move -325 60 250",
         "close",
         "delta 20 5 -10",
-        "park",
+        "roll 110",
         "open",
         "delta 0 0 101",
         "move -395 65 240",
@@ -134,7 +183,9 @@ def test_live_loop(monkeypatch, tmp_path):
         "close",
         "roll 0",
         "delta 0 0 25",
-        "open",
+        "move -435 80 260 15 -15 5",
+        "delta 0 -4 5 -5 5 -5",
+        "delta 0 5 0",
         "park",
     ]
     ids = [uuid.uuid4().hex for _ in commands]
@@ -182,7 +233,7 @@ def test_live_loop(monkeypatch, tmp_path):
     )
     task.run(prepare())
     results = [json.loads((workspace / (key + ".json")).read_text()) for key in ids]
-    assert [i for i, r in enumerate(results) if r["error"]] == [4, 6, 10, 14]
+    assert [i for i, r in enumerate(results) if r["error"]] == [4, 6, 10]
     assert results[6]["error"] == "Rejected"
     assert set(results[0]) == {
         "n",
@@ -191,6 +242,8 @@ def test_live_loop(monkeypatch, tmp_path):
         "q",
         "tilt_deg",
         "roll_deg",
+        "pitch_deg",
+        "yaw_deg",
         "jaw_rad",
         "error",
         "image",
@@ -201,9 +254,17 @@ def test_live_loop(monkeypatch, tmp_path):
     assert results[10]["error"] == "Rejected"
     assert np.allclose(results[10]["tip_mm"], results[9]["tip_mm"], atol=0.1)
     assert np.allclose(results[11]["tip_mm"], results[9]["tip_mm"], atol=0.25)
-    assert all(r["roll_deg"] == pytest.approx(45, abs=0.15) for r in results[11:])
+    assert all(r["roll_deg"] == pytest.approx(45, abs=0.15) for r in results[11:14])
+    assert results[14]["roll_deg"] == pytest.approx(0, abs=0.15)
+    assert all(r["jaw_rad"] == 0.83 for r in results[13:])
+    for i, expected in [(16, [15, -15, 5]), (17, [10, -10, 0]), (18, [10, -10, 0])]:
+        assert np.allclose(
+            [results[i][k] for k in ("roll_deg", "pitch_deg", "yaw_deg")], expected, atol=0.2
+        )
+    assert np.allclose(results[18]["tip_mm"], [-435, 81, 265], atol=1)
     assert np.allclose(results[15]["tip_mm"], [-475, 100, 245], atol=1)
     unwind = json.loads((tmp_path / "roll.json").read_text())
+    assert unwind["gripper"] == motion.OPEN
     assert np.allclose(unwind["tip_m"], START, atol=0.001)
     assert abs(roll_degrees(np.array(unwind["tip_R"]))) < 0.15
     assert not (workspace / "ready").exists()
