@@ -6,6 +6,6 @@ A native macOS harness and controller that lets Astra 6.3 (or your favorite comp
 
 [![Wrist view of the gripper picking up a red ball and dropping it into a clear cup](docs/ball-in-cup.webp)](docs/ball-in-cup.mp4)
 
-*Wrist view at 8× speed*
+*Wrist view at 10× speed*
 
 [Setup and operation](docs/setup.md) · [Wrist camera and printable mount](hardware/README.md) · [Agent prompt](plans/operator.txt)
