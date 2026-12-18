@@ -106,9 +106,12 @@ class Live(Motion):
             yaw_deg=yaw,
             jaw_rad=round(self.hand.position, 4) if self.hand else None,
             error=error,
-            image="view.jpg",
+            image="current.jpg",
         )
-        (self.workspace / "current.jpg").write_bytes((self.folder / (name + ".jpg")).read_bytes())
+        # Publish one complete, native-resolution camera frame before its measurement reply.
+        frame = self.workspace / "current.tmp"
+        frame.write_bytes((self.folder / (name + ".jpg")).read_bytes())
+        os.replace(frame, self.workspace / "current.jpg")
         tmp = self.workspace / (key + ".tmp")
         tmp.write_text(json.dumps(data))
         os.replace(tmp, self.workspace / (key + ".json"))

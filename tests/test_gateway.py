@@ -98,7 +98,7 @@ def test_pitch_yaw_pivot_and_interrupted_park():
 
 def test_session_isolation(tmp_path):
     one = live.new_workspace(tmp_path)
-    (one / "view.jpg").touch()
+    (one / "current.jpg").touch()
     two = live.new_workspace(tmp_path)
     assert one != two and [p.name for p in two.iterdir()] == ["act.py"]
 
@@ -248,6 +248,8 @@ def test_live_loop(monkeypatch, tmp_path):
         "error",
         "image",
     }
+    assert all(r["image"] == "current.jpg" for r in results)
+    assert (workspace / "current.jpg").read_bytes() == b"frame"
     assert results[3]["jaw_rad"] == 0.83
     assert np.allclose(results[3]["tip_mm"], [-305, 65, 240], atol=1)
     assert np.allclose(results[9]["tip_mm"], [-520, 115, 202], atol=1)

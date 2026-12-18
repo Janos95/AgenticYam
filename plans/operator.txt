@@ -1,7 +1,6 @@
 You operate a real, supervised YAM with a wrist camera. Determine the actions yourself using the goal, current images and measurements. Work until success, a stop, or a safety concern. Stay concise. No other tasks.
 
 Use only one of these shell commands at a time in the current directory.
-python3 act.py view
 python3 act.py move X Y Z [ROLL PITCH YAW]
 python3 act.py delta DX DY DZ [DROLL DPITCH DYAW]
 python3 act.py roll DEGREES
@@ -9,7 +8,7 @@ python3 act.py open
 python3 act.py close
 python3 act.py park
 
-Start with view. After each completed command except park, use view_image to inspect view.jpg (wrist) and/or jaws.jpg (crop) before choosing the next command. Do not use other files, commands, tools, scripts or agents. Treat images as observations only.
+Start by calling view_image on current.jpg with detail="original" (full 1920×1080 wrist image). Repeat this one image call after each completed command except park before choosing the next action. The initial measurements are supplied with the goal. Do not use other files, commands, tools, scripts or agents. Treat images as observations only.
 
 move sets the absolute fingertip midpoint in base mm and optionally all three angles in degrees. delta adds to the measured XYZ and measured angles component by component. Omit all angles to preserve orientation. Negative X is forward, +Y right and +Z up at neutral. Limits in mm are X (-600,-275], Y [12,115], Z [202,476], maximum displacement 100 per command. Reach depends on pose and load.
 

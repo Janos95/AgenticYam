@@ -3,7 +3,6 @@
 import json
 import os
 import shutil
-import subprocess
 import sys
 import time
 import uuid
@@ -19,8 +18,7 @@ def publish(result=None):
         rows = json.loads(history.read_text()) if history.exists() else []
         rows = [r for r in rows if r["id"] != name][-2:]
         if result and result.get("image"):
-            for frame in ("view", "jaws"):
-                shutil.copyfile(root / f"{frame}.jpg", root / f"{name}-{frame}.jpg")
+            shutil.copyfile(root / "current.jpg", root / f"{name}-view.jpg")
         rows.append(
             dict(
                 id=name,
@@ -62,26 +60,4 @@ while not reply.exists():
     time.sleep(0.05)
 data = json.loads(reply.read_text())
 print(json.dumps(data), flush=True)
-if data.get("image"):
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-y",
-            "-i",
-            str(root / "current.jpg"),
-            "-vf",
-            "scale=1024:-2",
-            "-q:v",
-            "2",
-            str(root / "view.jpg"),
-            "-vf",
-            "crop=820:680:550:210",
-            "-q:v",
-            "2",
-            str(root / "jaws.jpg"),
-        ],
-        check=True,
-    )
 publish(data)

@@ -53,7 +53,6 @@ static void startPreview(NSView *view) {
 
 @interface Observation : NSButton
 @property(strong) NSImage *wide;
-@property(strong) NSImage *detail;
 @property(strong) NSTextField *caption;
 @property(strong) NSImageView *thumb;
 @property(strong) NSPanel *viewer;
@@ -123,15 +122,9 @@ static void startPreview(NSView *view) {
     [self.viewer orderFrontRegardless];
 }
 - (void)mouseDown:(NSEvent *)event {
-    [self showImage:(event.modifierFlags & NSEventModifierFlagOption) ? self.detail : self.wide];
+    [self showImage:self.wide];
 }
 - (void)mouseUp:(NSEvent *)event {
-    [self.viewer orderOut:nil];
-}
-- (void)rightMouseDown:(NSEvent *)event {
-    [self showImage:self.detail];
-}
-- (void)rightMouseUp:(NSEvent *)event {
     [self.viewer orderOut:nil];
 }
 @end
@@ -182,16 +175,11 @@ static NSArray *readPhotos(void) {
             pending
                 ? nil
                 : [[NSImage alloc] initWithContentsOfFile:[stem stringByAppendingString:@"-view.jpg"]];
-        NSImage *detail =
-            pending
-                ? nil
-                : [[NSImage alloc] initWithContentsOfFile:[stem stringByAppendingString:@"-jaws.jpg"]];
         [result addObject:@{
             @"label" : name,
             @"pending" : @(pending),
             @"rejected" : @([state isEqual:@"rejected"]),
-            @"wide" : wide ?: NSNull.null,
-            @"detail" : detail ?: NSNull.null
+            @"wide" : wide ?: NSNull.null
         }];
     }
     return result;
@@ -212,7 +200,6 @@ static void watchPhotos(NSArray<Observation *> *tiles) {
                 Observation *t = tiles[i];
                 NSDictionary *r = i < rows.count ? rows[i] : nil;
                 t.wide = r[@"wide"] == NSNull.null ? nil : r[@"wide"];
-                t.detail = r[@"detail"] == NSNull.null ? nil : r[@"detail"];
                 t.thumb.image = t.wide
                                     ?: ([r[@"pending"] boolValue]
                                             ? [NSImage imageWithSystemSymbolName:@"ellipsis"

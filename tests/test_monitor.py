@@ -1,7 +1,6 @@
 """Replay client replies in temporary folders. No camera or arm access."""
 
 import json
-import shutil
 import subprocess
 import sys
 import time
@@ -12,10 +11,6 @@ from agentic_yam.live import new_workspace
 
 
 def test_client_observation_history(tmp_path):
-    if not shutil.which("ffmpeg"):
-        import pytest
-
-        pytest.skip("No ffmpeg for client images")
     folder = new_workspace(tmp_path)
     (folder / "ready").write_text("session")
     for n, cmd in enumerate(["view", "roll -45", "move -345 67 300 45 -20 10", "close", "open"]):
@@ -36,15 +31,16 @@ def test_client_observation_history(tmp_path):
             req = json.loads((folder / "next").read_text())
             (folder / "next").unlink()
             assert history[-1]["cmd"] == req["cmd"] == cmd.split()
-            out = {"image": "view.jpg", "error": "Rejected" if n == 3 else None}
+            out = {"image": "current.jpg", "error": "Rejected" if n == 3 else None}
             (folder / "reply").write_text(json.dumps(out))
             (folder / "reply").rename(folder / (req["id"] + ".json"))
             assert json.loads(client.communicate(timeout=5)[0]) == out
             assert client.returncode == 0
         rows = json.loads((folder / "history.json").read_text())
-        for key in ["jaws", "view"]:
-            assert (folder / (req["id"] + "-" + key + ".jpg")).read_bytes() == (
-                folder / (key + ".jpg")
-            ).read_bytes()
+        frame = folder / (req["id"] + "-view.jpg")
+        assert frame.read_bytes() == (folder / "current.jpg").read_bytes()
+        assert Image.open(frame).size == (1920, 1080)
+        assert not list(folder.glob("*jaws*.jpg"))
+        assert not (folder / "view.jpg").exists()
     assert [row["cmd"][0] for row in rows] == ["move", "close", "open"]
     assert [row["state"] for row in rows] == ["done", "rejected", "done"]
