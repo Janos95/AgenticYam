@@ -1,6 +1,6 @@
 # AgenticYam
 
-Codex controls a real YAM robot arm with a single wrist camera.
+Astra 6.3 controls a real YAM robot arm with a single wrist camera.
 
 > Pick up the small ball to the left of the cup and drop it into the cup. Leave the cup upright and in place.
 
