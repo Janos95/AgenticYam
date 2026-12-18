@@ -45,7 +45,18 @@ class Cell:
         q = least_squares(
             err, np.clip(start, lower, upper), bounds=(lower, upper), gtol=1.0e-10, max_nfev=200
         ).x
-        return q, err(q)
+        if np.linalg.norm(err(q)) <= 0.00015:
+            return q
+
+        # Diagnostic only. This second solution must never become a motion target.
+        message = f"IK failed at {np.round(np.asarray(p) * 1000, 1).tolist()} mm"
+        estimate = least_squares(err, q, max_nfev=50).x
+        if np.linalg.norm(err(estimate)) <= 0.00015:
+            for i, (angle, (lo, hi)) in enumerate(zip(estimate, self.limits), 1):
+                if not lo <= angle <= hi:
+                    limit = lo if angle < lo else hi
+                    message += f", J{i} estimated {np.degrees(angle):.2f}° vs limit {np.degrees(limit):.2f}°"
+        raise ValueError(message)
 
 
 def observe():

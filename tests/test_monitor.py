@@ -1,10 +1,14 @@
-"""Replay client replies in temporary folders. No camera or arm access."""
+"""Exercise the operator's actual stdio connection with synthetic frames."""
 
+import asyncio
+import base64
+import io
 import json
-import subprocess
 import sys
-import time
+from pathlib import Path
 
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 from PIL import Image
 
 from agentic_yam.live import new_workspace
@@ -12,35 +16,54 @@ from agentic_yam.live import new_workspace
 
 def test_client_observation_history(tmp_path):
     folder = new_workspace(tmp_path)
-    (folder / "ready").write_text("session")
-    for n, cmd in enumerate(["view", "roll -45", "move -345 67 300 45 -20 10", "close", "open"]):
-        Image.new("RGB", (1920, 1080), (50 * n, 5, 85)).save(folder / "current.jpg")
-        with subprocess.Popen(
-            [sys.executable, "act.py", *cmd.split()], cwd=folder, stdout=subprocess.PIPE
-        ) as client:
-            deadline = time.monotonic() + 4
-            while time.monotonic() < deadline:
-                if (folder / "next").exists() and (folder / "history.json").exists():
-                    history = json.loads((folder / "history.json").read_text())
-                    if history[-1]["state"] == "pending":
-                        break
-                time.sleep(0.01)
-            else:
-                client.kill()
-                raise AssertionError("Command never entered pending state")
-            req = json.loads((folder / "next").read_text())
-            (folder / "next").unlink()
-            assert history[-1]["cmd"] == req["cmd"] == cmd.split()
-            out = {"image": "current.jpg", "error": "Rejected" if n == 3 else None}
-            (folder / "reply").write_text(json.dumps(out))
-            (folder / "reply").rename(folder / (req["id"] + ".json"))
-            assert json.loads(client.communicate(timeout=5)[0]) == out
-            assert client.returncode == 0
-        rows = json.loads((folder / "history.json").read_text())
-        frame = folder / (req["id"] + "-view.jpg")
-        assert frame.read_bytes() == (folder / "current.jpg").read_bytes()
-        assert Image.open(frame).size == (1920, 1080)
-        assert not list(folder.glob("*jaws*.jpg"))
-        assert not (folder / "view.jpg").exists()
+    script = Path(__file__).resolve().parents[1] / "tools" / "act.py"
+    params = StdioServerParameters(command=sys.executable, args=["-I", str(script)], cwd=folder)
+
+    def reply(key, n):
+        name = f"{key}-view.jpg"
+        Image.new("RGB", (1920, 1080), (35 * n, 5, 85)).save(folder / name)
+        data = dict(n=n, image=name, error="Table clearance" if n == 4 else None)
+        (folder / "reply").write_text(json.dumps(data))
+        (folder / "reply").rename(folder / f"{key}.json")
+        (folder / "ready").write_text(key)
+        return (folder / name).read_bytes()
+
+    def check(result, n, image):
+        assert not result.isError
+        text, frame = result.content
+        assert json.loads(text.text) == dict(n=n, error="Table clearance" if n == 4 else None)
+        assert frame.meta == {"codex/imageDetail": "original"}
+        assert frame.mimeType == "image/jpeg" and base64.b64decode(frame.data) == image
+        assert Image.open(io.BytesIO(image)).size == (1920, 1080)
+
+    async def run():
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+            assert [t.name for t in (await session.list_tools()).tools] == ["step"]
+
+            async def step(cmd, n):
+                return await session.call_tool("step", {"action": cmd, "n": n})
+
+            initial = reply("initial", 1)
+            check(await step("view", 0), 1, initial)
+            for n, cmd in enumerate(["roll -45", "move -345 67 300 45 -20 10", "close", "open"], 1):
+                pending = asyncio.create_task(step(cmd, n))
+                async with asyncio.timeout(3):
+                    while not (folder / "next").exists():
+                        await asyncio.sleep(0.01)
+                req = json.loads((folder / "next").read_text())
+                assert req["cmd"] == cmd.split()
+                assert (await step("open", n)).isError
+                assert json.loads((folder / "next").read_text()) == req
+                image = reply(req["id"], n + 1)
+                (folder / "next").unlink()
+                check(await pending, n + 1, image)
+                assert (await step("open", n)).isError
+                assert not (folder / "next").exists()
+            (folder / "ready").unlink()
+            assert (await step("open", 5)).isError
+
+    asyncio.run(run())
+    rows = json.loads((folder / "history.json").read_text())
     assert [row["cmd"][0] for row in rows] == ["move", "close", "open"]
     assert [row["state"] for row in rows] == ["done", "rejected", "done"]

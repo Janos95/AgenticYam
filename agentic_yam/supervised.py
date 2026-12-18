@@ -148,7 +148,7 @@ class Arm:
             u += min(0.009, now - last)
             last = now
             cam.check()
-            target = start + (step.q - start) * blend(u / step.seconds)
+            target = step.at(start, u / step.seconds)
             self.tick(target)
         p, R = self.cell.pose(self.q)
         print(step.name, "actual rad", self.q.round(4), "tip mm", (1000 * p).round(1), flush=True)

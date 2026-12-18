@@ -3,10 +3,11 @@
 import math
 
 import numpy as np
+from scipy.interpolate import CubicSpline
 from scipy.spatial.transform import Rotation
 
 from .cell import Cell
-from .path import DOWN, MIN_X, MIN_Y, MIN_Z, REST, VIEW1, Step, pose_goal, verify_path
+from .path import DOWN, MIN_X, MIN_Y, MIN_Z, REST, VIEW1, Step, pose_goal, speed_limits, verify_path
 
 START = np.array([-0.345, 0.074, 0.247])
 MAX_ROLL = 90.0
@@ -63,24 +64,19 @@ def prepare():
     return steps
 
 
-def _segment(cell, q, start, end, name, depth=0):
-    """Refine the joint interpolation where a change of approach bends the tip path."""
-    step = pose_goal(name, end[:3], 1, wait=0.10, R=_rotation(*end[3:]), seed=q, cell=cell)
-    length = np.linalg.norm(end[:3] - start[:3])
+def _segment(cell, q, start, end, depth=0):
+    """Return (fraction of this interval, IK knot) pairs, refining curved turns."""
+    goal = cell.ik(q, end[:3], _rotation(*end[3:]))
     if np.max(abs(end[4:] - start[4:])) > 1e-6:
         mid = (start + end) / 2
-        pm, rm = cell.pose((step.q + q) / 2)
+        pm, rm = cell.pose((goal + q) / 2)
         error = Rotation.from_matrix(rm @ _rotation(*mid[3:]).T).magnitude()
         if np.linalg.norm(pm - mid[:3]) > 0.00018 or error > math.radians(0.25):
             if depth >= 5:
                 raise ValueError("Unstable pose interpolation")
-            first = _segment(cell, q, start, mid, name, depth + 1)
-            return first + _segment(cell, first[-1].q, mid, end, name, depth + 1)
-    near_table = min(start[2], end[2]) < 0.060
-    speed = 0.009 if near_table else 0.032
-    joint_speed = 0.12 if near_table else 0.235
-    step.seconds = max(0.35, 1.875 * np.max(abs(step.q - q)) / joint_speed, 1.875 * length / speed)
-    return [step]
+            first = _segment(cell, q, start, mid, depth + 1)
+            return first + _segment(cell, first[-1][1], mid, end, depth + 1)
+    return [(0.5**depth, goal)]
 
 
 def _line(cell, current, start, end, name):
@@ -93,12 +89,24 @@ def _line(cell, current, start, end, name):
         math.ceil(abs(diff[3]) / MAX_ROLL - 1e-7),
         math.ceil(np.max(abs(diff[4:])) / 8.0 - 1e-7),
     )
-    legs = []
+    knots = [(0.0, current)]
     for goal in np.linspace(start, start + diff, n + 1)[1:]:
-        legs.extend(_segment(cell, current, start, goal, name))
-        current = legs[-1].q
+        knots.extend(_segment(cell, knots[-1][1], start, goal))
         start = goal
-    return legs
+
+    # One time law through all IK knots. Slow the whole curve enough for the
+    # fastest joint and tip, with a sampling margin. verify_path checks it again.
+    widths, positions = zip(*knots)
+    curve = CubicSpline(np.cumsum(widths) / n, positions)
+    step = Step(name, positions[-1], 0.5, wait=0.5, curve=curve)
+    samples = max(200, 16 * len(knots))
+    qs = np.array([step.at(current, t) for t in np.linspace(0, 1, samples + 1)])
+    tips = np.array([cell.pose(q)[0] for q in qs])
+    joint_max, tip_max = speed_limits(tips[:, 2].min())
+    joint_time = np.max(np.abs(np.diff(qs, axis=0))) / joint_max
+    tip_time = np.linalg.norm(np.diff(tips, axis=0), axis=1).max() / tip_max
+    step.seconds = max(step.seconds, 1.01 * samples * max(joint_time, tip_time))
+    return step
 
 
 def route(nominal, waypoints, rest=False, roll=None):
@@ -124,7 +132,7 @@ def route(nominal, waypoints, rest=False, roll=None):
             end[4:] = 0
         orientation(*end[3:])
         stationary = np.linalg.norm(end[:3] - start[:3]) < 1e-6
-        legs.extend(_line(c, current, start, end, "orient" if stationary else "go"))
+        legs.append(_line(c, current, start, end, "orient" if stationary else "go"))
         current = legs[-1].q
         start = end
     if rest:
@@ -135,10 +143,8 @@ def route(nominal, waypoints, rest=False, roll=None):
     if roll is not None:
         end = start.copy()
         end[3] = checked_roll(roll)
-        legs.extend(_line(c, current, start, end, "roll"))
+        legs.append(_line(c, current, start, end, "roll"))
         current = legs[-1].q
-    if legs:
-        legs[-1].wait = 1.35
     if rest:
         legs.extend(
             [
@@ -153,7 +159,10 @@ def route(nominal, waypoints, rest=False, roll=None):
     verify_path(legs, start_q=nominal, require_rest=rest, quiet=True)
     if not rest and (np.max(abs(start[4:])) > 0.01 or start[1] < 0.012 or start[2] < 0.202):
         # A valid endpoint alone does not imply we can retract from a tilted pose.
-        route(current, [START], rest=True)
+        try:
+            route(current, [START], rest=True)
+        except ValueError as exc:
+            raise ValueError(f"Return path failed: {exc}") from exc
     return legs
 
 
@@ -184,6 +193,7 @@ def decode(cmd, p, R=None):
     x, y, z = xyz
     if not (MIN_X < x <= -0.275 and MIN_Y <= y <= 0.115 and MIN_Z <= z <= 0.476):
         raise ValueError("Workspace limit")
-    if np.linalg.norm(xyz - p) > 0.100000001:
-        raise ValueError("Step limit")
+    distance = np.linalg.norm(xyz - p)
+    if distance > 0.100000001:
+        raise ValueError(f"Step limit {1000 * distance:.1f} mm, maximum 100 mm")
     return target

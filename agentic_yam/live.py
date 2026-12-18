@@ -2,11 +2,12 @@
 
 import json
 import os
-import shutil
 import tempfile
 import time
 import uuid
 from pathlib import Path
+
+import numpy as np
 
 from .camera import TOOLS
 from .gateway import START, decode, route, rpy_degrees
@@ -17,9 +18,7 @@ from .recovery import ParkRequested
 
 def new_workspace(parent=TOOLS):
     """Fresh tool directory for each worker, without prior observations."""
-    workspace = Path(tempfile.mkdtemp(prefix="live-", dir=parent))
-    shutil.copyfile(TOOLS.parent / "tools" / "act.py", workspace / "act.py")
-    return workspace
+    return Path(tempfile.mkdtemp(prefix="live-", dir=parent))
 
 
 class Live(Motion):
@@ -98,22 +97,23 @@ class Live(Motion):
             n=self.seq,
             action=cmd,
             tip_mm=(p * 1000).round(2).tolist(),
-            q=self.arm.q.round(4).tolist(),
-            tilt_deg=pitch,
+            q_deg=np.degrees(self.arm.q).round(2).tolist(),
             roll_deg=roll,
             pitch_deg=pitch,
             yaw_deg=yaw,
             jaw_rad=round(self.hand.position, 4) if self.hand else None,
             error=error,
-            image="current.jpg",
+            image=key + "-view.jpg",
         )
-        # Publish one complete, native-resolution camera frame before its measurement reply.
-        self.view_id = uuid.uuid4().hex
+        if key == "initial":
+            data["joint_limits_deg"] = np.degrees(self.arm.cell.limits).round(2).tolist()
+        # Each immutable reply names its own frame, even if a later request arrives.
+        self.view_id = key
         result = json.dumps(data).encode()
         for dest, contents in (
-            ("current.jpg", (self.folder / (name + ".jpg")).read_bytes()),
-            ("ready", self.view_id.encode()),
+            (data["image"], (self.folder / (name + ".jpg")).read_bytes()),
             (key + ".json", result),
+            ("ready", self.view_id.encode()),
         ):
             tmp = self.workspace / "report.tmp"
             tmp.write_bytes(contents)
@@ -143,7 +143,7 @@ class Live(Motion):
             park_steps = self.move_request(cmd)
         except ValueError as exc:
             print("Rejected:", exc, flush=True)
-            park_steps, error = None, "Rejected"
+            park_steps, error = None, str(exc) or "Invalid request"
         self.report(key, cmd, error)
         self.idle_since = self.clock()
         return park_steps

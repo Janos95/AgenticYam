@@ -8,7 +8,7 @@ from i2rt.motor_drivers.utils import DM_ENABLE
 
 from . import gripper
 from .interlock import label, stopped
-from .path import REST, blend, clearance
+from .path import REST, clearance
 
 OPEN = -1.1
 PINCH = 0.943
@@ -114,7 +114,7 @@ class Motion:
             now = time.monotonic()
             t += min(0.009, now - t0)
             t0 = now
-            q = self.nominal + (step.q - self.nominal) * blend(t / step.seconds)
+            q = step.at(self.nominal, t / step.seconds)
             self.tick(q, step.name not in ("A", "back", "park"))
         self.nominal = step.q
         self.wait(step.wait, step.name not in ("A", "back", "park"))

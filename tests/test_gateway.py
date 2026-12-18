@@ -149,12 +149,12 @@ def test_yaw_uses_short_arc_across_wrap(monkeypatch):
     end = np.r_[START, 0, 0, -179]
     steps = []
 
-    def segment(cell, q, a, b, name):
+    def segment(cell, q, a, b):
         steps.append(b[5] - a[5])
-        return [Step(name, q, 1)]
+        return [(1, q)]
 
     monkeypatch.setattr(gateway, "_segment", segment)
-    gateway._line(None, REST, start, end, "orient")
+    gateway._line(Cell(), REST, start, end, "orient")
     assert steps == [2]
 
 
@@ -169,7 +169,7 @@ def test_pitch_yaw_pivot_and_interrupted_park():
     next_q = route(s.q, [], roll=-15)[-1].q
     assert np.allclose(rpy_degrees(c.pose(next_q)[1]), [-15, -30, 12], atol=0.01)
     mid = len(turn) // 2
-    cursor = (turn[mid].q + turn[mid - 1].q) / 2
+    cursor = turn[mid].at(q, 0.5)
     park = route(cursor, [START], rest=True)
     assert np.allclose(c.pose(park[-3].q)[1], DOWN, atol=0.001)
     assert np.allclose(park[-1].q, REST)
@@ -179,7 +179,7 @@ def test_session_isolation(tmp_path):
     one = live.new_workspace(tmp_path)
     (one / "current.jpg").touch()
     two = live.new_workspace(tmp_path)
-    assert one != two and [p.name for p in two.iterdir()] == ["act.py"]
+    assert one != two and not list(two.iterdir())
 
 
 def test_stale_request_replies_without_motion(monkeypatch, tmp_path):
@@ -208,13 +208,15 @@ def test_absolute_wrist_roll_and_return():
         command = decode(["roll", str(angle)], START)
         steps = route(q, [], roll=command)
         if angle == -90:
-            assert len(steps) == 2
-            assert abs(roll_degrees(c.pose(steps[0].q)[1])) < 0.01
+            assert len(steps) == 1
+            assert len(steps[0].curve.x) == 3
+            assert abs(roll_degrees(c.pose(steps[0].at(q, 0.5))[1])) < 0.01
         for s in steps:
             assert s.name == "roll"
-            assert 1.875 * max(abs(s.q - q)) / s.seconds <= 0.235001
-            for fraction in np.linspace(0, 1, 21):
-                p, R = c.pose(q + (s.q - q) * fraction)
+            path = [s.at(q, u) for u in np.linspace(0, 1, 501)]
+            assert np.max(np.abs(np.diff(path, axis=0))) * 500 / s.seconds <= 0.235
+            for sample in path:
+                p, R = c.pose(sample)
                 assert np.linalg.norm(p - START) < 0.00025
                 assert abs(roll_degrees(R)) <= 90.01
             q = s.q
@@ -229,7 +231,7 @@ def test_park_from_partial_roll():
     start = prepare()[-1].q
     q = route(start, [[-0.52, 0.06, 0.225]])[-1].q
     turn = route(q, [], roll=-90)[0]
-    cursor = q + (turn.q - q) * 0.5
+    cursor = turn.at(q, 0.5)
     steps = route(cursor, [START], rest=True)
     assert [s.name for s in steps[-3:]] == ["roll", "back", "park"]
     for step in steps[:-3]:
@@ -340,13 +342,12 @@ def test_live_loop(monkeypatch, tmp_path):
     task.run(prepare())
     results = [json.loads((workspace / (key + ".json")).read_text()) for key in ids]
     assert [i for i, r in enumerate(results) if r["error"]] == [4, 6, 10]
-    assert results[6]["error"] == "Rejected"
+    assert results[6]["error"] == "Step limit 101.0 mm, maximum 100 mm"
     assert set(results[0]) == {
         "n",
         "action",
         "tip_mm",
-        "q",
-        "tilt_deg",
+        "q_deg",
         "roll_deg",
         "pitch_deg",
         "yaw_deg",
@@ -354,12 +355,15 @@ def test_live_loop(monkeypatch, tmp_path):
         "error",
         "image",
     }
-    assert all(r["image"] == "current.jpg" for r in results)
-    assert (workspace / "current.jpg").read_bytes() == b"frame"
+    initial = json.loads((workspace / "initial.json").read_text())
+    assert initial["joint_limits_deg"] == np.degrees(task.arm.cell.limits).round(2).tolist()
+    assert initial["joint_limits_deg"][0] == [-150, 180]
+    assert all(r["image"] == key + "-view.jpg" for key, r in zip(ids, results))
+    assert all((workspace / r["image"]).read_bytes() == b"frame" for r in results)
     assert results[3]["jaw_rad"] == 0.83
     assert np.allclose(results[3]["tip_mm"], [-305, 65, 240], atol=1)
     assert np.allclose(results[9]["tip_mm"], [-520, 115, 202], atol=1)
-    assert results[10]["error"] == "Rejected"
+    assert "Gravity compensation J2" in results[10]["error"]
     assert np.allclose(results[10]["tip_mm"], results[9]["tip_mm"], atol=0.1)
     assert np.allclose(results[11]["tip_mm"], results[9]["tip_mm"], atol=0.25)
     assert all(r["roll_deg"] == pytest.approx(45, abs=0.15) for r in results[11:14])
@@ -396,3 +400,29 @@ def test_shoulder_reserve_before_motion():
     assert TMAX[1] - 4.0 < abs(cell.gravity()[1]) < GMAX[1]
     with pytest.raises(ValueError, match="Gravity compensation"):
         route(prepare()[-1].q, [point])
+
+
+def test_ik_limit_is_diagnostic_only():
+    q = prepare()[-1].q
+    with pytest.raises(ValueError, match="J1 estimated 184.90° vs limit 180.00°"):
+        route(q, [[-0.345, -0.016, 0.240, 0, -30, 0]])
+    (step,) = route(q, [[-0.345, -0.016, 0.240, 0, -30, -6]])
+    assert step.q[0] <= Cell().limits[0, 1]
+
+
+def test_continuous_cartesian_motion():
+    q = prepare()[-1].q
+    goal = np.r_[START + [-0.020, -0.070, -0.030], 0, -15, 0]
+    (step,) = route(q, [goal])
+    assert step.wait == 0.5
+    assert len(step.curve.x) > 3
+    c = Cell()
+    samples = [step.at(q, t) for t in np.linspace(0, 1, 2001)]
+    xyz = np.array([c.pose(s)[0] for s in samples])
+    assert np.allclose(xyz[[0, -1]], [START, goal[:3]], atol=0.00015)
+    speeds = np.linalg.norm(np.diff(xyz, axis=0), axis=1) * 2000 / step.seconds
+    assert max(speeds) <= 0.032 and min(speeds[500:1500]) > 0.02
+    assert max(speeds[0], speeds[-1]) < 1e-5
+    step.seconds *= 0.65
+    with pytest.raises(ValueError, match="Fast"):
+        verify_path([step], start_q=q, require_rest=False, quiet=True)

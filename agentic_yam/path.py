@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import mujoco as mj
 import numpy as np
+from scipy.interpolate import CubicSpline
 
 from .cell import GMAX, TMAX, Cell
 
@@ -28,6 +29,22 @@ class Step:
     q: np.ndarray
     seconds: float
     wait: float = 0.6
+    curve: CubicSpline | None = None
+
+    def at(self, start, u):
+        """The planner and the servo sample the same normalized motion."""
+        if self.curve is None:
+            return start + (self.q - start) * blend(u)
+        # Integrate a smooth velocity ramp over the first and last quarter.
+        # Position, velocity and acceleration are continuous at both joins.
+        t = max(0.0, min(u, 1 - u))
+        s = (16 * t**3 * (1 - 2 * t) if t < 0.25 else t - 0.125) / 0.75
+        return self.curve(s if u < 0.5 else 1 - s)
+
+
+def speed_limits(z):
+    """Joint rad/s and tip m/s for a Cartesian command."""
+    return (0.12, 0.009) if z < 0.060 else (0.235, 0.032)
 
 
 def survey():
@@ -70,10 +87,12 @@ def clearance(p, R, *, planned=False):
     up = R[2]
     heights = p[2] + _BOUNDS[:, :3] @ up - _BOUNDS[:, 3:] @ abs(up)
     low = heights.min()
-    if not np.isfinite(low) or low < (0.006 if planned else 0.003):
-        raise ValueError("Table clearance")
-    if heights[4:].min() < (0.025 if planned else 0.020):
-        raise ValueError("Table clearance")
+    for part, height, minimum in (
+        ("fingers", heights[:4].min(), 6 if planned else 3),
+        ("palm/camera", heights[4:].min(), 25 if planned else 20),
+    ):
+        if not np.isfinite(height) or height < minimum / 1000:
+            raise ValueError(f"Table clearance {part} {1000 * height:.2f} mm, minimum {minimum} mm")
     return low
 
 
@@ -84,7 +103,7 @@ def _arm_separation(c, *, fingers_only=False):
         for b in range(7 if fingers_only else a + 2, 9):
             dist = mj.mj_geomDistance(c.m, c.d, a, b, 0.03, None)
             if not np.isfinite(dist) or dist < 0.004:
-                raise ValueError(f"Self clearance {a}/{b} {dist:.4f}")
+                raise ValueError(f"Self clearance geoms {a}/{b} {1000 * dist:.5f} mm < 4 mm")
             minimum = min(minimum, dist)
     return minimum
 
@@ -101,15 +120,18 @@ def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=F
     separation = np.inf
     count = 0
     for step in steps:
-        if not np.all(np.isfinite(step.q)) or step.seconds <= 0:
+        if not np.all(np.isfinite(step.q)) or not 0 < step.seconds < np.inf:
             raise ValueError("Invalid step")
-        if np.max(abs(step.q - start)) * 1.875 / step.seconds > 0.28:
+        if step.curve is None and np.max(abs(step.q - start)) * 1.875 / step.seconds > 0.28:
             raise ValueError(f"Fast joint step {step.name}")
+        if step.curve is not None and not np.allclose(step.at(start, 0), start, atol=1e-8, rtol=0):
+            raise ValueError("Discontinuous path")
         n = int(np.ceil(step.seconds * 100))
         last = c.pose(start)[0]
         pivot = last if step.name in ("roll", "orient") else None
+        previous = start
         for i in range(n + 1):
-            q = start + (step.q - start) * blend(i / n)
+            q = step.at(start, i / n)
             p, R = c.pose(q)
             if (
                 np.min(q - c.limits[:, 0]) < -0.0001
@@ -130,19 +152,31 @@ def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=F
                 raise ValueError("Arm table clearance")
             if pivot is not None and np.linalg.norm(p - pivot) > 0.00025:
                 raise ValueError("Roll moved fingertip midpoint")
-            if mode == "agent" and not np.all(np.abs(c.gravity()) <= PLAN_GMAX):
-                raise ValueError("Gravity compensation limit")
+            if mode == "agent":
+                load = np.abs(c.gravity())
+                if not np.all(load <= PLAN_GMAX):
+                    j = np.argmax(load - PLAN_GMAX)
+                    raise ValueError(
+                        f"Gravity compensation J{j + 1} {load[j]:.2f} Nm, limit {PLAN_GMAX[j]:g} Nm"
+                    )
             v = np.linalg.norm(last - p) * n / step.seconds
             vmax = max(vmax, v)
-            if v > 0.105:
-                raise ValueError(f"Fast tip at {step.name}: {v:.3f} m/s")
-            last = p
+            joint_max, tip_max = (0.28, 0.105)
+            if step.curve is not None:
+                joint_max, tip_max = speed_limits(min(p[2], last[2]))
+            if np.max(abs(q - previous)) * n / step.seconds > joint_max:
+                raise ValueError(f"Fast joint step {step.name}")
+            if v > tip_max:
+                raise ValueError(f"Fast tip at {step.name}: {v:.4f} m/s")
+            previous, last = q, p
             separation = min(separation, _arm_separation(c))
             # The default model pose has closed fingers. Check both fully spread tips too.
             if mode == "agent":
                 c.pose(q, width=2 * c.m.jnt_range[6, 1])
                 separation = min(separation, _arm_separation(c, fingers_only=True))
             count += 1
+        if not np.allclose(q, step.q, atol=1e-8, rtol=0):
+            raise ValueError("Incorrect path endpoint")
         if not quiet:
             print(step.name, "tip mm", np.round(p * 1000, 1))
         start = step.q
@@ -164,10 +198,7 @@ def pose_goal(name, p, seconds, wait=0.75, R=DOWN, seed=None, cell=None):
     c = cell if cell is not None else Cell()
     if seed is None:
         seed = [2.86, 1.18, 0.54, 0.64, -0.28, 0.0]
-    q, error = c.ik(seed, p, R)
-    if not np.all(np.isfinite(error)) or np.linalg.norm(error) > 0.00015:
-        raise ValueError(f"Unreachable tip goal {name}")
-    return Step(name, q, seconds, wait)
+    return Step(name, c.ik(seed, p, R), seconds, wait)
 
 
 def stereo():

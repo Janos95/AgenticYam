@@ -10,6 +10,7 @@ dependencies = [
     "numpy>=1.26",
     "i2rt",
     "mink<1.0",
+    "mcp>=1.26,<2",
 ]
 
 [tool.uv]
