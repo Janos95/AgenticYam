@@ -63,17 +63,19 @@ MuJoCo contains the robot and gripper. The controller checks sampled paths for s
 - The planner interpolates XYZ and angles, solves each pose from the preceding joint configuration, and subdivides turns with excessive midpoint error. A cubic spline passes through the solved joint positions with a smooth speed ramp at each end of the command. The servo and path checker use the same curve. The checker samples at least 100 times per second of planned motion with both closed and fully open fingertip geometry. The controller holds for 0.5 seconds after the command before reporting the wrist view. The gripper timing is unchanged. Tilted moves also get an offline return-path check before motion. These checks do not predict contact with external objects.
 - `park` plans the return before releasing anything. It opens the jaws in place, verifies opening, levels the hand while retracting to the initial observation position, resets roll there and returns to the support. Any load can drop at the starting location. STOP by itself does not request opening.
 
-The base sits directly on the flat tabletop at Z = 0. Commands accept Y from −150 to 115 mm and Z from 7 to 476 mm, subject to pose and path checks. The planner requires 6 mm below the full finger envelope and 25 mm below the palm and camera. The corresponding live hold thresholds are 3 and 20 mm. These distances come from the arm model and joint feedback. They do not account for surface irregularities, mounting error, the USB cable or objects in the jaws. For a Cartesian path below 60 mm at any sample the planner uses the slower limits of 9 mm/s and 0.12 rad/s for the whole command. Otherwise the limits are 32 mm/s and 0.235 rad/s. Recheck the table height if the mount changes.
+The base sits directly on the flat tabletop at Z = 0. Commands accept Y from −150 to 115 mm and Z from 7 to 476 mm, subject to pose and path checks. The planner requires 6 mm below the full finger envelope and 25 mm below the palm and camera. The corresponding live hold thresholds are 3 and 20 mm. These distances come from the arm model and joint feedback. They do not account for surface irregularities, mounting error, the USB cable or objects in the jaws. Below 60 mm the Cartesian limits are 9 mm/s and 0.12 rad/s. Above that height they are 32 mm/s and 0.235 rad/s. The planner checks both endpoints of each sample interval and its neighbors and chooses one duration that meets all local limits. The speed ramp stays smooth across the threshold. Recheck the table height if the mount changes.
 
 Forward reach varies with height and lateral position. The bench boundary is X > −600 mm. Before motion, each sampled pose must fit the gravity compensation limits. For the shoulder, the planner reserves 4 N·m of the 13 N·m feedback limit for other control effort, leaving 9 N·m for modeled compensation. This margin comes from prior motion logs and does not predict contact forces. The live 10 N·m compensation and 13 N·m feedback limits remain in effect.
 
-Start the panel with `.local/stop .local/panel` using an existing private panel directory. Run `uv run python -m agentic_yam.supervised agent` in a dedicated terminal. Never clear a stop flag to start motion. Terminal confirmation starts travel to the observation pose. Wait for AGENT INTERFACE READY. Use its fresh working directory for the ephemeral operator.
-
-With the supervisor running, set `WORKSPACE` to that directory and `TASK` to the goal. From the repository root, launch the operator in a second terminal. This allows the operator to move the arm through the supervisor for this session.
+Start the panel with `.local/stop .local/panel` using an existing private panel directory. Never clear a stop flag to start motion. To launch the operator automatically after the first observation, set `TASK` to the goal and run the following from the repository root in a dedicated terminal.
 
 ```sh
-tools/operator.sh "$WORKSPACE" "$TASK"
+uv run python -m agentic_yam.supervised agent --task "${TASK:?Set TASK for this run}"
 ```
+
+Check the displayed task before confirming at the terminal. Confirmation starts arm motion. The supervisor publishes the first wrist frame and measurements before signaling a background thread to start the operator once. The operator log and answer are in the run's capture directory as `astra.log` and `astra.txt`.
+
+For manual launch, omit `--task`, wait for AGENT INTERFACE READY, and set `WORKSPACE` to the printed directory. In a second terminal run `tools/operator.sh "$WORKSPACE" "$TASK"`. Use only one operator per session.
 
 The launcher uses an ephemeral Codex CLI session with read-only shell access and a session-local MCP server. Only its `yam.step` tool gets automatic permission from the launcher. No global MCP settings are changed. The default is Astra 6.3 at medium effort on the priority tier. Set `YAM_MODEL` to override the model.
 

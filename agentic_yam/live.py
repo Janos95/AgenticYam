@@ -2,7 +2,10 @@
 
 import json
 import os
+import shutil
+import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -11,7 +14,7 @@ import numpy as np
 
 from .camera import TOOLS
 from .gateway import START, decode, route, rpy_degrees
-from .interlock import label
+from .interlock import label, stopped
 from .motion import OPEN, PINCH, Motion
 from .recovery import ParkRequested
 
@@ -19,6 +22,32 @@ from .recovery import ParkRequested
 def new_workspace(parent=TOOLS):
     """Fresh tool directory for each worker, without prior observations."""
     return Path(tempfile.mkdtemp(prefix="live-", dir=parent))
+
+
+def prepare_operator(workspace, folder, task):
+    """Prepare one launch outside the servo loop, gated on the first observation."""
+    if not shutil.which("codex"):
+        raise RuntimeError("Codex CLI not found")
+    repo = TOOLS.parent
+    shutil.copyfile(repo / "plans/operator.txt", folder / "operator.txt")
+    ready = threading.Event()
+
+    def launch():
+        ready.wait()
+        if stopped():
+            return
+        with (folder / "astra.txt").open("w") as out, (folder / "astra.log").open("w") as log:
+            result = subprocess.run(
+                [repo / "tools/operator.sh", workspace, task],
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=log,
+            )
+            if result.returncode:
+                print(f"Operator exited {result.returncode}. Check {folder}/astra.log", flush=True)
+
+    threading.Thread(target=launch, daemon=True).start()
+    return ready
 
 
 class Live(Motion):
@@ -148,7 +177,7 @@ class Live(Motion):
         self.idle_since = self.clock()
         return park_steps
 
-    def run(self, steps):
+    def run(self, steps, operator_ready=None):
         self.reversible = False
         self.drive(steps)
         self.start_hand()
@@ -158,6 +187,8 @@ class Live(Motion):
         channel.unlink(missing_ok=True)
         try:
             self.report("initial", ["view"])
+            if operator_ready is not None:
+                operator_ready.set()
             print("AGENT INTERFACE READY", self.workspace, flush=True)
             self.idle_since = self.clock()
             while True:

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -67,3 +68,28 @@ def test_client_observation_history(tmp_path):
     rows = json.loads((folder / "history.json").read_text())
     assert [row["cmd"][0] for row in rows] == ["move", "close", "open"]
     assert [row["state"] for row in rows] == ["done", "rejected", "done"]
+
+
+def test_operator_launch_waits_for_ready(monkeypatch, tmp_path):
+    import threading
+
+    from agentic_yam import live
+
+    workspace = new_workspace(tmp_path)
+    started = threading.Event()
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        started.set()
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(live.shutil, "which", lambda name: "/fake/codex")
+    monkeypatch.setattr(live, "stopped", lambda: False)
+    monkeypatch.setattr(live.subprocess, "run", run)
+    task = "A goal with spaces"
+    gate = live.prepare_operator(workspace, tmp_path, task)
+    assert not started.wait(0.05)
+    gate.set()
+    assert started.wait(2)
+    assert calls == [[live.TOOLS.parent / "tools/operator.sh", workspace, task]]

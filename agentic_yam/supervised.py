@@ -162,13 +162,25 @@ class Arm:
 def run():
     kind = sys.argv[1] if len(sys.argv) > 1 else "survey"
 
+    task = None
+    if len(sys.argv) > 2:
+        if (
+            kind != "agent"
+            or len(sys.argv) != 4
+            or sys.argv[2] != "--task"
+            or not sys.argv[3].strip()
+        ):
+            raise SystemExit('Expected agent --task "goal"')
+        task = sys.argv[3]
+        print("Operator task:", task)
+
     pool = None
     if kind == "agent":
         import multiprocessing as mp
         from concurrent.futures import ProcessPoolExecutor
 
         from .gateway import prepare
-        from .live import Live, new_workspace
+        from .live import Live, new_workspace, prepare_operator
 
         pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
         steps = pool.submit(prepare).result()
@@ -192,6 +204,7 @@ def run():
     folder = Path("captures") / time.strftime(kind + "-%Y%m%d-%H%M%S")
     folder.mkdir()
     print(folder, flush=True)
+    operator_ready = prepare_operator(workspace, folder, task) if task else None
     cell = Cell()
     with Camera().stream() as cam, MacBus(serial) as bus:
         state = check_idle(bus, True)
@@ -238,7 +251,7 @@ def run():
                 if kind == "agent":
                     transfer = Live(arm, cam, folder, pool, workspace)
                     arm.transfer = transfer
-                    transfer.run(steps)
+                    transfer.run(steps, operator_ready)
                 else:
                     begin = REST
                     for step in steps:

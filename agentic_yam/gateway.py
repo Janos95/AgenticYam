@@ -4,6 +4,7 @@ import math
 
 import numpy as np
 from scipy.interpolate import CubicSpline
+from scipy.ndimage import minimum_filter1d
 from scipy.spatial.transform import Rotation
 
 from .cell import Cell
@@ -102,10 +103,13 @@ def _line(cell, current, start, end, name):
     samples = max(200, 16 * len(knots))
     qs = np.array([step.at(current, t) for t in np.linspace(0, 1, samples + 1)])
     tips = np.array([cell.pose(q)[0] for q in qs])
-    joint_max, tip_max = speed_limits(tips[:, 2].min())
-    joint_time = np.max(np.abs(np.diff(qs, axis=0))) / joint_max
-    tip_time = np.linalg.norm(np.diff(tips, axis=0), axis=1).max() / tip_max
-    step.seconds = max(step.seconds, 1.01 * samples * max(joint_time, tip_time))
+    # Include the adjacent interval on each side so a crossing between samples
+    # is still slow as the spline accelerates or decelerates.
+    heights = minimum_filter1d(np.minimum(tips[:-1, 2], tips[1:, 2]), size=3)
+    joint_max, tip_max = np.array([speed_limits(z) for z in heights]).T
+    joint_time = np.abs(np.diff(qs, axis=0)).max(axis=1) / joint_max
+    tip_time = np.linalg.norm(np.diff(tips, axis=0), axis=1) / tip_max
+    step.seconds = max(step.seconds, 1.01 * samples * max(joint_time.max(), tip_time.max()))
     return step
 
 

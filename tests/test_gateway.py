@@ -1,4 +1,5 @@
 import json
+import threading
 import uuid
 from types import SimpleNamespace
 
@@ -339,7 +340,9 @@ def test_live_loop(monkeypatch, tmp_path):
     task = live.Live(
         Arm(), SimpleNamespace(latest=b"frame", check=lambda: None), tmp_path, Pool(), workspace
     )
-    task.run(prepare())
+    ready = threading.Event()
+    task.run(prepare(), ready)
+    assert ready.is_set()
     results = [json.loads((workspace / (key + ".json")).read_text()) for key in ids]
     assert [i for i, r in enumerate(results) if r["error"]] == [4, 6, 10]
     assert results[6]["error"] == "Step limit 101.0 mm, maximum 100 mm"
@@ -426,3 +429,20 @@ def test_continuous_cartesian_motion():
     step.seconds *= 0.65
     with pytest.raises(ValueError, match="Fast"):
         verify_path([step], start_q=q, require_rest=False, quiet=True)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_table_speed_transition(reverse):
+    low, high = ([-0.38, -0.01, z] for z in (0.0591, 0.157))
+    start, end = (high, low) if reverse else (low, high)
+    cell = Cell()
+    q = pose_goal("start", start, 1, R=orientation(0, -40, -20)).q
+    (step,) = route(q, [end])
+    samples = np.array([step.at(q, t) for t in np.linspace(0, 1, 4001)])
+    points = np.array([cell.pose(s)[0] for s in samples])
+    dt = step.seconds / (len(samples) - 1)
+    slow = np.minimum(points[:-1, 2], points[1:, 2]) < 0.060
+    v = np.linalg.norm(np.diff(points, axis=0), axis=1) / dt
+    omega = np.abs(np.diff(samples, axis=0)).max(axis=1) / dt
+    assert max(v[slow]) <= 0.009 and max(omega[slow]) <= 0.12
+    assert 0.02 < max(v[~slow]) <= 0.032 and max(omega[~slow]) <= 0.235
