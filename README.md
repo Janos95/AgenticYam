@@ -65,7 +65,15 @@ The base sits directly on the flat tabletop at Z = 0. Commands accept Y from −
 
 Forward reach varies with height and lateral position. The bench boundary is X > −600 mm. Before motion, each sampled pose must fit the gravity compensation limits. For the shoulder, the planner reserves 4 N·m of the 13 N·m feedback limit for other control effort, leaving 9 N·m for modeled compensation. This margin comes from prior motion logs and does not predict contact forces. The live 10 N·m compensation and 13 N·m feedback limits remain in effect.
 
-Start the panel with `.local/stop .local/panel` using an existing private panel directory. Run `uv run python -m agentic_yam.supervised agent` in a dedicated terminal. Never clear a stop flag to start motion. Terminal confirmation starts travel to the observation pose. Wait for AGENT INTERFACE READY. Use its fresh working directory for the ephemeral operator. Pass the contents of `plans/operator.txt`, one goal file, then the fresh workspace’s `initial.json`. Use `plans/goal.txt` for the cable or `plans/ball.txt` for the ball and cup. Each client action runs via `python3 act.py`. Images supplied to the model are private.
+Start the panel with `.local/stop .local/panel` using an existing private panel directory. Run `uv run python -m agentic_yam.supervised agent` in a dedicated terminal. Never clear a stop flag to start motion. Terminal confirmation starts travel to the observation pose. Wait for AGENT INTERFACE READY. Use its fresh working directory for the ephemeral operator.
+
+Set `WORKSPACE` to that directory and `TASK` to the user's task description for this run. From the repository root, assemble the prompt and pass it to the operator on standard input.
+
+```sh
+cat plans/operator.txt && printf '%s\n' "${TASK:?Set TASK for this run}" && cat "${WORKSPACE:?Set WORKSPACE}/initial.json"
+```
+
+Each client action runs via `python3 act.py` in the workspace. Images supplied to the model are private.
 
 Manual STOP and a 100 second idle timeout both require operator action. After two healthy seconds, the panel can offer Resume and, during the operating phase with settled jaws, Open & Park. Confirm only after inspecting the scene. Console recovery is limited to a timing hold. Park returns via the observation pose with the jaws open. It has no object avoidance. Wait for the terminal to confirm all drives disabled.
 
