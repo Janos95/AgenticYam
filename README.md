@@ -7,7 +7,7 @@ uv sync --locked
 make
 uv run python -m agentic_yam sim
 uv run python -m agentic_yam check
-uv run python -m agentic_yam exposure 35
+uv run python -m agentic_yam exposure
 uv run python -m agentic_yam photo
 uv run python -m agentic_yam bench --camera --seconds 10
 uv run python -m pytest
@@ -15,8 +15,20 @@ uv run python -m pytest
 
 - `check` and `bench` expect disabled drives. Their CAN send filter accepts only status requests and register reads. Angles are raw motor angles in rad. The I2RT configuration survey runs with repairs off. An ambiguous adapter selection fails unless a unique `--serial` is given before the command.
 - The USB driver uses the device's clock for classic 1 Mbit/s CAN, a dedicated RX thread and a bounded echo queue. Keep the camera on a separate USB controller if possible. macOS scheduling has jitter. A seven-motor read benchmark does not demonstrate closed-loop performance.
-- `exposure` reads the setting. `exposure 35` means 3.5 ms, tuned for a sunlit bench. `exposure auto` restores aperture priority. `photo` captures a 180°-corrected wrist image with no audio. Camera timestamps are host-clock presentation timestamps, not exact shutter times.
+- `exposure` reads the setting. `exposure 15` requests 1.5 ms. The firmware accepts `exposure auto` but did not correct dark frames in the bench test. `photo` captures a 180°-corrected wrist image with no audio. Camera timestamps are host-clock presentation timestamps, not exact shutter times.
 - `sim` uses I2RT's MuJoCo robot, without connecting hardware. Do not run the upstream real robot constructor as a diagnostic. It can repair registers, energize the arm and cycle the jaws.
+
+## Automatic wrist exposure
+
+With the panel running, start this camera-only command in a separate terminal before the timing check. Keep it running across trials.
+
+```sh
+uv run python -m agentic_yam exposure track > .local/exposure.csv
+```
+
+The meter samples the fingertip region and a wider area about four times per second, without changing the full-resolution operator image. It waits for two consistent measurements before adjusting the hardware. The requested values span 0.2–6.2 ms and skip settings with inconsistent brightness on this ELP. The CSV records the camera timestamp, the two brightness percentiles and the previous and next UVC settings in 100 µs units. Exposure can still reach its limit in low light.
+
+When started with a live panel the meter exits if its heartbeat disappears for three seconds. Otherwise it runs until interrupted. Ctrl-C in the meter terminal stops tracking and leaves the last exposure set. Only one process can change exposure through this CLI at a time.
 
 ## Supervised empty-gripper test (moves hardware)
 

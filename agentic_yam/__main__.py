@@ -36,7 +36,7 @@ def main():
     sub.add_parser("sim", help="exercise the simulated YAM in MuJoCo, no USB")
     cam = sub.add_parser("photo", help="take a wrist camera photo")
     cam.add_argument("path", nargs="?", type=Path, default=Path("captures/wrist.jpg"))
-    exp = sub.add_parser("exposure", help="query the ELP, set exposure in 100 us units, or auto")
+    exp = sub.add_parser("exposure", help="ELP query, 100 us units, firmware auto or wrist track")
     exp.add_argument("value", nargs="?")
     bench_cli = sub.add_parser("bench", help="sequential read-only status benchmark")
     bench_cli.add_argument("--camera", action="store_true")
@@ -48,7 +48,19 @@ def main():
     if args.action == "sim":
         sim()
     elif args.action == "exposure":
-        subprocess.run([TOOLS / "elp"] + ([args.value] if args.value else []), check=True)
+        from .exposure import track, writer
+
+        if args.value is None:
+            subprocess.run([TOOLS / "elp"], check=True)
+        else:
+            with writer():
+                if args.value == "track":
+                    try:
+                        track()
+                    except KeyboardInterrupt:
+                        pass
+                else:
+                    subprocess.run([TOOLS / "elp", args.value], check=True)
     elif args.action == "replay":
         replay(args.folder)
     elif args.action == "photo":
