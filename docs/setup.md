@@ -81,6 +81,8 @@ The launcher uses an ephemeral Codex CLI session with read-only shell access and
 
 The first `step(action="view", n=0)` reads the latest observation without requesting motion. Subsequent calls pass one action string and the last returned number `n`. The tool returns measurements and the original wrist JPEG together. Only one command may be pending or in progress. The supervisor rejects requests from an older observation, before the last resume, or at least three seconds old. A park reply acknowledges the request before retraction. Confirm the final drive status in the supervisor.
 
+Each run saves `mcp.jsonl` with monotonic timestamps in seconds. Subtract an observation’s `t` from the next command’s `t` with the same `n` to measure the gap between steps. This includes transport, image processing and model time. Commands that fail before returning an observation have only a command entry.
+
 A rejected plan returns the failed check, including whether the return path failed. An IK error can include an estimated out-of-range joint angle at an intermediate point. This estimate is diagnostic only. A rejected command never uses the estimate as a target.
 
 Manual STOP and a 100 second idle timeout both require operator action. After two healthy seconds, the panel can offer Resume and, during the operating phase with settled jaws, Open & Park. Confirm only after inspecting the scene. Console recovery is limited to a timing hold. Park returns via the observation pose with the jaws open. It has no object avoidance. Wait for the terminal to confirm all drives disabled.

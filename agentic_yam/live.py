@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 
 import numpy as np
@@ -56,6 +57,11 @@ class Live(Motion):
         self.pool = pool
         self.workspace = workspace
         self.seq = 0
+
+    def save(self):
+        super().save()
+        with suppress(OSError):
+            shutil.copyfile(self.workspace / "mcp.jsonl", self.folder / "mcp.jsonl")
 
     def paths(self, points, rest=False, roll=None):
         work = self.pool.submit(route, self.nominal, points, rest, roll)

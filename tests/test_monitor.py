@@ -12,7 +12,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from PIL import Image
 
-from agentic_yam.live import new_workspace
+from agentic_yam.live import Live, new_workspace
 
 
 def test_client_observation_history(tmp_path):
@@ -68,6 +68,13 @@ def test_client_observation_history(tmp_path):
     rows = json.loads((folder / "history.json").read_text())
     assert [row["cmd"][0] for row in rows] == ["move", "close", "open"]
     assert [row["state"] for row in rows] == ["done", "rejected", "done"]
+
+    Live(None, None, tmp_path, None, folder).save()
+    events = [json.loads(line) for line in (tmp_path / "mcp.jsonl").read_text().splitlines()]
+    assert all(a["t"] <= b["t"] for a, b in zip(events, events[1:]))
+    assert [e["n"] for e in events if e["event"] == "observation"] == [1, 2, 3, 4, 5]
+    assert [e.get("action") for e in events[:3]] == ["view", None, "roll -45"]
+    assert events[-1]["event"] == "command"  # No observation after shutdown.
 
 
 def test_operator_launch_waits_for_ready(monkeypatch, tmp_path):

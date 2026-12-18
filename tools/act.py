@@ -6,12 +6,19 @@ import json
 import os
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, ImageContent, TextContent
 
 server = FastMCP("yam", log_level="WARNING")
+
+
+def stamp(event, n, **fields):
+    row = dict(t=time.monotonic(), event=event, n=n, **fields)
+    with suppress(OSError), open("mcp.jsonl", "a") as log:
+        print(json.dumps(row), file=log)
 
 
 def publish(key, cmd, state):
@@ -58,6 +65,7 @@ async def request(view, cmd):
 @server.tool()
 async def step(action: str, n: int) -> CallToolResult:
     """Start with view and n=0. Then send one action with the last observation number n."""
+    stamp("command", n, action=action)
     ready = Path("ready")
     if not ready.is_file():
         raise RuntimeError("No running operator session")
@@ -68,7 +76,7 @@ async def step(action: str, n: int) -> CallToolResult:
             raise ValueError("Stale observation number. No command sent.")
         data = await request(view, action.split())
     frame = Path(data.pop("image")).read_bytes()
-    return CallToolResult(
+    result = CallToolResult(
         content=[
             TextContent(type="text", text=json.dumps(data)),
             ImageContent(
@@ -79,6 +87,8 @@ async def step(action: str, n: int) -> CallToolResult:
             ),
         ]
     )
+    stamp("observation", data["n"])
+    return result
 
 
 if __name__ == "__main__":
