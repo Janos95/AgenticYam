@@ -9,6 +9,8 @@ from .cell import GMAX, TMAX, Cell
 
 # Forward is negative X. Keep the outer bench boundary independent of arm reach.
 MIN_X = -0.600
+MIN_Y = -0.150
+MIN_Z = 0.007
 # Shoulder feedback exceeded modeled compensation by about 3.95 Nm in prior runs.
 # Reserve 4 Nm for control effort while planning. Live trip thresholds stay unchanged.
 PLAN_GMAX = GMAX.copy()
@@ -43,19 +45,34 @@ def blend(u):
     return u**3 * (10 + u * (-15 + 6 * u))
 
 
-def clearance(p, R):
-    """Fixed bench envelope and conservative gripper, wrist and camera heights."""
-    if not (MIN_X < p[0] < -0.2 and -0.04 < p[1] < 0.167 and 0.12 < p[2] < 0.505):
-        raise ValueError("Workspace limit")
-    low = min(
-        p[2] + R[2] @ off - radius
-        for off, radius in (
-            ([0, 0, -0.045], 0.064),
-            ([0, 0, -0.116], 0.067),
-            ([0, -0.0695, -0.096], 0.048),
-        )
+# Tool coordinates relative to grasp_site in metres. Each row is a box centre
+# and half lengths. The first four enclose both fingers throughout their travel.
+# The last two cover the palm and the mounted ELP including its bracket.
+_BOUNDS = (
+    np.array(
+        [
+            [0, 0, -7.4, 54, 8, 7.6],
+            [0, 0, -29.5, 58, 21, 14.5],
+            [0, 0, -53.5, 68, 21, 9.5],
+            [0, 0, -78.5, 72, 35, 15.5],
+            [0, 0, -120, 52, 34, 38],
+            [0, -60, -98, 36, 36, 24],
+        ]
     )
-    if not np.isfinite(low) or low < 0.050:
+    / 1000
+)
+
+
+def clearance(p, R, *, planned=False):
+    """Base and tabletop share Z=0. Allow for tracking error before commanding a pose."""
+    if not (MIN_X < p[0] < -0.2 and MIN_Y - 0.02 < p[1] < 0.167 and 0 < p[2] < 0.505):
+        raise ValueError("Workspace limit")
+    up = R[2]
+    heights = p[2] + _BOUNDS[:, :3] @ up - _BOUNDS[:, 3:] @ abs(up)
+    low = heights.min()
+    if not np.isfinite(low) or low < (0.006 if planned else 0.003):
+        raise ValueError("Table clearance")
+    if heights[4:].min() < (0.025 if planned else 0.020):
         raise ValueError("Table clearance")
     return low
 
@@ -76,6 +93,8 @@ def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=F
     if mode not in ("agent", "survey", "stereo"):
         raise ValueError("Unknown mode")
     c = Cell()
+    # Check the arm links as well as the hand. Exclude the fixed base.
+    boxes = c.m.geom_aabb[1:6]
     start = REST if start_q is None else np.array(start_q)
     low = np.inf
     vmax = 0.0
@@ -102,10 +121,13 @@ def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=F
                 raise ValueError(f"Outside survey bounds at {p}")
             if mode == "stereo" and (p[0] < -0.365 or abs(p[1]) > 0.16):
                 raise ValueError(f"Outside stereo bounds: {p}")
-            if not (0.13 < p[2] < 0.49):
+            if not (0 < p[2] < 0.49):
                 raise ValueError(f"Workspace {p}")
-            # Use the same bench limits as live tracking and recovery.
-            low = min(low, clearance(p, R))
+            low = min(low, clearance(p, R, planned=True))
+            z = c.d.geom_xmat[1:6, 6:9]
+            bottom = c.d.geom_xpos[1:6, 2] + (z * boxes[:, :3] - abs(z) * boxes[:, 3:]).sum(1)
+            if not np.all(bottom >= 0.020):
+                raise ValueError("Arm table clearance")
             if pivot is not None and np.linalg.norm(p - pivot) > 0.00025:
                 raise ValueError("Roll moved fingertip midpoint")
             if mode == "agent" and not np.all(np.abs(c.gravity()) <= PLAN_GMAX):

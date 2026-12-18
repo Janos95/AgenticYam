@@ -6,7 +6,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from .cell import Cell
-from .path import DOWN, MIN_X, REST, VIEW1, Step, pose_goal, verify_path
+from .path import DOWN, MIN_X, MIN_Y, MIN_Z, REST, VIEW1, Step, pose_goal, verify_path
 
 START = np.array([-0.345, 0.074, 0.247])
 MAX_ROLL = 90.0
@@ -59,7 +59,10 @@ def _segment(cell, q, start, end, name, depth=0):
                 raise ValueError("Unstable pose interpolation")
             first = _segment(cell, q, start, mid, name, depth + 1)
             return first + _segment(cell, first[-1].q, mid, end, name, depth + 1)
-    step.seconds = max(0.35, 1.875 * np.max(abs(step.q - q)) / 0.235, 1.875 * length / 0.032)
+    near_table = min(start[2], end[2]) < 0.060
+    speed = 0.009 if near_table else 0.032
+    joint_speed = 0.12 if near_table else 0.235
+    step.seconds = max(0.35, 1.875 * np.max(abs(step.q - q)) / joint_speed, 1.875 * length / speed)
     return [step]
 
 
@@ -130,7 +133,7 @@ def route(nominal, waypoints, rest=False, roll=None):
     if not rest and sum(s.seconds + s.wait for s in legs) > 60:
         raise ValueError("Motion too long for client timeout")
     verify_path(legs, start_q=nominal, require_rest=rest, quiet=True)
-    if not rest and np.max(abs(start[4:])) > 0.01:
+    if not rest and (np.max(abs(start[4:])) > 0.01 or start[1] < 0.012 or start[2] < 0.202):
         # A valid endpoint alone does not imply we can retract from a tilted pose.
         route(current, [START], rest=True)
     return legs
@@ -161,7 +164,7 @@ def decode(cmd, p, R=None):
     if target.size == 6:
         orientation(*target[3:])
     x, y, z = xyz
-    if not (MIN_X < x <= -0.275 and 0.012 <= y <= 0.115 and 0.202 <= z <= 0.476):
+    if not (MIN_X < x <= -0.275 and MIN_Y <= y <= 0.115 and MIN_Z <= z <= 0.476):
         raise ValueError("Workspace limit")
     if np.linalg.norm(xyz - p) > 0.100000001:
         raise ValueError("Step limit")

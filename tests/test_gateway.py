@@ -54,11 +54,53 @@ def test_forward_workspace():
         target = decode(cmd.split(), p)
         assert np.allclose(target, [-0.565, 0.04, 0.34])
         assert clearance(target, DOWN) > 0.05
-    for cmd in ("move -600 40 340", "delta -91 0 0", "move -510 11 340", "move -510 40 477"):
+    for cmd in ("move -600 40 340", "delta -91 0 0", "move -510 -151 340", "move -510 40 477"):
         with pytest.raises(ValueError, match="Workspace"):
             decode(cmd.split(), p)
     with pytest.raises(ValueError, match="Workspace"):
         clearance(np.array([-0.600, 0.04, 0.34]), DOWN)
+
+
+def test_tabletop_reach_and_tilt():
+    p = np.array([-0.34, -0.06, 0.06])
+    target = decode("move -340 -70 8 0 -90 0".split(), p)
+    assert np.allclose(target[:3], [-0.34, -0.07, 0.008])
+    with pytest.raises(ValueError, match="Workspace"):
+        decode("move -340 -70 6".split(), p)
+    down = orientation(0, -90, 0)
+    assert clearance(target[:3], down, planned=True) >= 0.006
+    for unsafe in (DOWN, orientation(0, -40, 0), orientation(35, -30, 0)):
+        with pytest.raises(ValueError, match="Table clearance"):
+            clearance(target[:3], unsafe, planned=True)
+    with pytest.raises(ValueError, match="Table clearance"):
+        clearance(np.array([-0.35, 0.04, 0.003]), down)
+
+
+def test_hand_bounds_cover_actual_mesh_vertices():
+    from agentic_yam.path import _BOUNDS
+
+    c = Cell()
+    for gap in (0, c.m.jnt_range[6, 1] * 2):
+        p, r = c.pose(REST, gap)
+        for i in (6, 7, 8):
+            mesh = c.m.geom_dataid[i]
+            first = c.m.mesh_vertadr[mesh]
+            v = c.m.mesh_vert[first : first + c.m.mesh_vertnum[mesh]].astype(float)
+            local = np.einsum("ji,ki->kj", r.T @ c.d.geom_xmat[i].reshape(3, 3), v)
+            local += r.T @ (c.d.geom_xpos[i] - p)
+            bounds = _BOUNDS[4:5] if i == 6 else _BOUNDS[:4]
+            inside = abs(local[:, None] - bounds[None, :, :3]) <= bounds[None, :, 3:]
+            assert inside.all(axis=2).any(axis=1).all()
+
+
+def test_low_approach_speed_and_park():
+    r = orientation(0, -60, -15)
+    pre = pose_goal("low", [-0.38, -0.01, 0.08], 1, R=r)
+    steps = route(pre.q, [[-0.38, -0.01, 0.012]])
+    speed, low, _ = verify_path(steps, start_q=pre.q, require_rest=False, quiet=True)
+    assert speed < 0.010 and low >= 0.006
+    home = route(steps[-1].q, [START], rest=True)
+    assert np.allclose(home[-1].q, REST)
 
 
 def test_pose_convention():
