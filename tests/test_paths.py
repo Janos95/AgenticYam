@@ -1,6 +1,9 @@
 import time
+from queue import Queue
+from threading import Event
 from unittest.mock import Mock
 
+import can
 import numpy as np
 import pytest
 
@@ -8,6 +11,7 @@ from agentic_yam import supervised as sup
 from agentic_yam.cell import Cell
 from agentic_yam.interlock import latch, stopped
 from agentic_yam.path import REST, Step, survey, verify_path
+from agentic_yam.transport import FRAME, MacBus
 
 
 def test_panel(tmp_path):
@@ -53,6 +57,73 @@ def test_deny_wrong_frames():
         with pytest.raises(ValueError):
             sup.exchange(bus, idx, d, True)
     bus._send.assert_not_called()
+
+
+def reply(i, enabled=True):
+    # Near-zero position, velocity, torque in the motor's unsigned wire encoding.
+    data = [i + 16 * enabled, 128, 0, 128, 8, 0, 25, 25]
+    return can.Message(arbitration_id=i + 16, is_extended_id=False, data=data)
+
+
+def test_late_feedback_holds_without_retransmission(monkeypatch):
+    arm = sup.Arm(Mock(), Cell(), REST)
+    arm.freeze = Mock()
+    monkeypatch.setattr(sup, "stopped", lambda: False)
+    arm.bus.recv.side_effect = [None, *map(reply, sup.JOINTS)]
+    arm.tick(REST)
+    assert [c.args[0].arbitration_id for c in arm.bus._send.call_args_list] == list(sup.JOINTS)
+    assert 0 <= arm.bus.recv.call_args_list[1].args[0] <= 0.05
+    arm.freeze.assert_called_once()
+    assert arm.freeze.call_args.args[0].startswith("Timing")
+
+
+def test_no_blind_retry():
+    arm = sup.Arm(Mock(), Cell(), REST)
+    arm.bus.recv.return_value = None
+    with pytest.raises(TimeoutError):
+        arm.drive(7, sup.gripper.drive_frame(0))
+    assert arm.bus.recv.call_count == 2
+    arm.bus._send.assert_called_once()
+    arm.bus._send.side_effect = TimeoutError("write")
+    with pytest.raises(TimeoutError, match="write"):
+        arm.drive(7, sup.gripper.drive_frame(0))
+    assert arm.bus.recv.call_count == 2
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_disable_with_late_motion_replies(missing):
+    arm = sup.Arm(Mock(), Cell(), REST)
+    arm.hand_on = True
+    arm.enabled = list(sup.JOINTS)
+    order = list(range(7, 0, -1))
+    ack = [None if missing and i == 5 else reply(i, False) for i in order]
+    arm.bus.recv.side_effect = [reply(3), reply(7), *ack]
+    if missing:
+        with pytest.raises(RuntimeError, match=r"Disable unverified for \[5\]"):
+            arm.disable()
+    else:
+        arm.disable()
+        assert not arm.enabled and not arm.hand_on
+    assert [c.args[0].arbitration_id for c in arm.bus._send.call_args_list] == order
+
+
+def test_failed_reader_only_allows_disable():
+    bus = object.__new__(MacBus)
+    bus.failed = RuntimeError("reader stopped")
+    bus.stop_event, bus.listen = Event(), False
+    bus.usb, bus.pending, bus.slots, bus.sent = Mock(), {}, Queue(), 0
+    bus.slots.put(0)
+    bus.usb.write.return_value = FRAME.size
+    with pytest.raises(can.CanError):
+        sup.exchange(bus, 1, sup.DM_ENABLE, True)
+    bus.usb.write.assert_not_called()
+    with pytest.raises(can.CanError):
+        sup.exchange(bus, 1, sup.DM_DISABLE, False)
+    assert FRAME.unpack(bus.usb.write.call_args.args[1])[-1] == sup.DM_DISABLE
+    bus.stop_event.set()
+    with pytest.raises(can.CanError, match="closed"):
+        sup.exchange(bus, 1, sup.DM_DISABLE, False)
+    bus.usb.write.assert_called_once()
 
 
 def test_recheck_resets_on_stale():

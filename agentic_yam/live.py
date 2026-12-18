@@ -28,7 +28,6 @@ class Live(Motion):
         self.pool = pool
         self.workspace = workspace
         self.seq = 0
-        self.session = uuid.uuid4().hex
 
     def paths(self, points, rest=False, roll=None):
         work = self.pool.submit(route, self.nominal, points, rest, roll)
@@ -109,14 +108,45 @@ class Live(Motion):
             image="current.jpg",
         )
         # Publish one complete, native-resolution camera frame before its measurement reply.
-        frame = self.workspace / "current.tmp"
-        frame.write_bytes((self.folder / (name + ".jpg")).read_bytes())
-        os.replace(frame, self.workspace / "current.jpg")
-        tmp = self.workspace / (key + ".tmp")
-        tmp.write_text(json.dumps(data))
-        os.replace(tmp, self.workspace / (key + ".json"))
-        (self.folder / (name + "-result.json")).write_text(json.dumps(data))
+        self.view_id = uuid.uuid4().hex
+        result = json.dumps(data).encode()
+        for dest, contents in (
+            ("current.jpg", (self.folder / (name + ".jpg")).read_bytes()),
+            ("ready", self.view_id.encode()),
+            (key + ".json", result),
+        ):
+            tmp = self.workspace / "report.tmp"
+            tmp.write_bytes(contents)
+            os.replace(tmp, self.workspace / dest)
+        (self.folder / (name + "-result.json")).write_bytes(result)
         label("Astra • Observing")
+
+    def handle(self, packet):
+        try:
+            msg = json.loads(packet)
+            key = uuid.UUID(hex=msg["id"]).hex
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return  # No usable reply address.
+        cmd, sent = msg.get("cmd"), msg.get("sent")
+        if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
+            return self.report(key, [], "Invalid command")
+        now = time.monotonic()
+        if (
+            msg.get("view") != self.view_id
+            or not isinstance(sent, (int, float))
+            or sent < self.arm.resumed_at
+            or not now - 3 < sent <= now
+        ):
+            return self.report(key, cmd, "Stale command")
+        error = None
+        try:
+            park_steps = self.move_request(cmd)
+        except ValueError as exc:
+            print("Rejected:", exc, flush=True)
+            park_steps, error = None, "Rejected"
+        self.report(key, cmd, error)
+        self.idle_since = self.clock()
+        return park_steps
 
     def run(self, steps):
         self.reversible = False
@@ -128,47 +158,23 @@ class Live(Motion):
         channel.unlink(missing_ok=True)
         try:
             self.report("initial", ["view"])
-            ready.write_text(self.session)
             print("AGENT INTERFACE READY", self.workspace, flush=True)
-            last = self.clock()
+            self.idle_since = self.clock()
             while True:
-                if self.clock() - last >= 100:
+                if self.clock() - self.idle_since >= 100:
                     # There is no map that would authorize a blind return on timeout.
                     self.arm.freeze("Idle timeout")
-                    last = self.clock()
+                    self.idle_since = self.clock()
                 self.tick(self.nominal)
                 if not channel.exists():
                     continue
-                packet = channel.read_bytes()
-                channel.unlink(missing_ok=True)
+                # Keep the single request slot occupied through publication of the reply.
                 try:
-                    if len(packet) > 1024:
+                    if channel.stat().st_size > 1024:
                         continue
-                    msg = json.loads(packet)
-                    key = uuid.UUID(hex=msg["id"]).hex
-                    if (
-                        msg["session"] != self.session
-                        or not 0 <= time.monotonic() - msg["sent"] < 3
-                    ):
-                        continue
-                    cmd = msg["cmd"]
-                    if (
-                        not isinstance(cmd, list)
-                        or not cmd
-                        or not all(isinstance(x, str) for x in cmd)
-                    ):
-                        continue
-                except (KeyError, TypeError, ValueError, AttributeError):
-                    continue
-                error = None
-                try:
-                    park_steps = self.move_request(cmd)
-                except ValueError as exc:
-                    park_steps = None
-                    error = "Rejected"
-                    print("Rejected:", exc, flush=True)
-                self.report(key, cmd, error)
-                last = self.clock()
+                    park_steps = self.handle(channel.read_bytes())
+                finally:
+                    channel.unlink(missing_ok=True)
                 if park_steps:
                     break
         except ParkRequested:

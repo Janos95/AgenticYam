@@ -9,11 +9,12 @@ from pathlib import Path
 
 import can
 import numpy as np
-from i2rt.motor_drivers.utils import DM_DISABLE, DM_ENABLE, pack_mit, unpack_mit_feedback
+from i2rt.motor_drivers.utils import DM_DISABLE, DM_ENABLE, pack_mit
 
+from . import gripper
 from .camera import Camera
 from .cell import GMAX, HW, TMAX, Cell
-from .diagnostics import SCALES, check_idle, read_uint, response, verify
+from .diagnostics import SCALES, FeedbackTimeout, check_idle, drive_state, read_uint, verify
 from .interlock import PANEL, label, latch, stopped
 from .path import REST, Step, blend, stereo, survey, verify_path
 from .transport import MacBus, prefer_interactive
@@ -29,10 +30,7 @@ def exchange(bus, i, data, enabled):
     ):
         raise ValueError("Not a supported arm command")
     bus._send(can.Message(arbitration_id=i, is_extended_id=False, data=data), 0.015)
-    s = unpack_mit_feedback(response(bus, i, 0.022), SCALES[i])
-    if s.error != int(enabled):
-        raise RuntimeError(f"Joint {i} responded with state {s.error}, expected {int(enabled)}")
-    return s
+    return drive_state(bus, i, enabled, 0.022)
 
 
 class Arm:
@@ -48,7 +46,9 @@ class Arm:
         self.camera = None
         self.last_target = q.copy()
         self.healthy = False
+        self.late = False
         self.paused = 0.0
+        self.resumed_at = 0.0
         self.latched = False
         self.t = time.monotonic()
 
@@ -64,21 +64,29 @@ class Arm:
 
     def disable(self):
         errors = []
-        if self.hand_on:
-            from . import gripper
-
+        motors = self.enabled + ([gripper.ID] if self.hand_on else [])
+        for i in reversed(motors):
             try:
-                gripper.command(self.bus, DM_DISABLE, False)
-            except Exception:
-                errors.append(7)
-        for i in reversed(self.enabled):
-            try:
-                exchange(self.bus, i, DM_DISABLE, False)
+                if i == gripper.ID:
+                    gripper.command(self.bus, DM_DISABLE, False)
+                else:
+                    exchange(self.bus, i, DM_DISABLE, False)
             except Exception:
                 errors.append(i)
         if errors:
             raise RuntimeError(f"CUT POWER. Disable unverified for {errors}")
         self.enabled.clear()
+        self.hand_on = False
+
+    def drive(self, i, data):
+        try:
+            if i == gripper.ID:
+                return gripper.command(self.bus, data, True)
+            return exchange(self.bus, i, data, True)
+        except FeedbackTimeout:
+            # One outstanding setpoint. Wait for its reply within this cycle, never resend.
+            self.late = True
+            return drive_state(self.bus, i, True, max(0, self.t + 0.05 - time.monotonic()))
 
     def tick(self, target, scale=1.0):
         # Pinned SDK YAM gains and gravity multipliers, zero velocity reference.
@@ -94,18 +102,19 @@ class Arm:
             self.latched = True
             self.freeze("STOP requested")
             return
+        elapsed = t - self.t
+        self.t = t
+        self.late = False
         out = []
         for j, i in enumerate(JOINTS):
             data = bytes(pack_mit(target[j], 0, HW.kp[j], HW.kd[j], tau[j], SCALES[i]))
-            out.append(exchange(self.bus, i, data, True))
+            out.append(self.drive(i, data))
         self.last_target = target.copy()
         self.q = np.array([s.position for s in out])
         self.vel = np.array([s.velocity for s in out])
         torque = np.array([s.torque for s in out])
         if not self.latched:
             self.rows.append([t, *self.q, *target, *self.vel, *torque])
-        elapsed = t - self.t
-        self.t = t
         self.healthy = bool(
             np.all(abs(torque) < TMAX)
             and max(max(s.temperature_mos, s.temperature_rotor) for s in out) < 50
@@ -115,7 +124,8 @@ class Arm:
                 self.freeze(f"Motion guard {elapsed:.3f}s velocity {self.vel} torque {torque}")
             if any(max(s.temperature_mos, s.temperature_rotor) > 55 for s in out):
                 self.freeze("Temperature guard")
-            if elapsed > 0.05:
+            if self.late or elapsed > 0.05:
+                elapsed = max(elapsed, time.monotonic() - t)
                 self.freeze(f"Timing {elapsed:.3f} s")
         time.sleep(max(0, 0.004 - (time.monotonic() - t)))
 

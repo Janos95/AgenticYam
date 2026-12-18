@@ -1,5 +1,6 @@
 """Read-only YAM follower checks. No call to the powered robot constructor."""
 
+import time
 from contextlib import contextmanager
 from unittest.mock import patch
 
@@ -24,24 +25,40 @@ SCALES = {idx: MotorType.get_motor_constants(kind) for idx, kind in CHAIN}
 CHANNEL = "yamcan0"
 
 
+class FeedbackTimeout(TimeoutError):
+    """The command was sent but its feedback is still outstanding."""
+
+
 def request(i, opcode=0xCC, register=0):
     return can.Message(
         arbitration_id=0x7FF, is_extended_id=False, data=[i, 0, opcode, register, 0, 0, 0, 0]
     )
 
 
-def response(bus, i, timeout=0.020):
-    reply = bus.recv(timeout)
-    if reply is None:
-        raise TimeoutError(f"No reply from motor {i}")
-    if (
-        reply.arbitration_id != i + 0x10
-        or len(reply.data) != 8
-        or reply.data[0] & 15 != i
-        or reply.is_extended_id
-    ):
-        raise RuntimeError(f"Unexpected reply to motor {i}: {reply}")
-    return reply.data
+def response(bus, i, timeout=0.020, *, disabling=False):
+    deadline = time.monotonic() + timeout
+    while (reply := bus.recv(timeout)) is not None:
+        if (
+            reply.arbitration_id == i + 0x10
+            and not reply.is_extended_id
+            and len(reply.data) == 8
+            and reply.data[0] & 15 == i
+            and (not disabling or reply.data[0] == i)
+        ):
+            return reply.data
+        # Only shutdown may skip late motion feedback. Never extend the deadline.
+        timeout = deadline - time.monotonic()
+        if not disabling or timeout <= 0:
+            raise RuntimeError(f"Unexpected reply to motor {i}: {reply}")
+    raise FeedbackTimeout(f"No reply from motor {i}")
+
+
+def drive_state(bus, i, enabled, timeout=0.020):
+    data = response(bus, i, timeout, disabling=not enabled)
+    state = unpack_mit_feedback(data, SCALES[i])
+    if state.error != int(enabled):
+        raise RuntimeError(f"Motor {i} responded with state {state.error}, expected {int(enabled)}")
+    return state
 
 
 def read_state(bus, i):

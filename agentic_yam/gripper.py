@@ -5,10 +5,10 @@ import time
 from pathlib import Path
 
 import can
-from i2rt.motor_drivers.utils import DM_DISABLE, DM_ENABLE, pack_mit, unpack_mit_feedback
+from i2rt.motor_drivers.utils import DM_DISABLE, DM_ENABLE, pack_mit
 
 from .camera import Camera
-from .diagnostics import SCALES, check_idle, read_state, read_uint, response, verify
+from .diagnostics import SCALES, check_idle, drive_state, read_state, read_uint, verify
 from .transport import MacBus
 
 ID = 7
@@ -36,10 +36,7 @@ def command(bus, payload, enabled):
         raise ValueError("Unexpected gripper frame")
     msg = can.Message(arbitration_id=ID, is_extended_id=False, data=payload)
     bus._send(msg, 0.012)
-    state = unpack_mit_feedback(response(bus, ID), SCALES[ID])
-    if state.error != int(enabled):
-        raise RuntimeError(f"Gripper drive state {state.error:#x}, expected {int(enabled)}")
-    return state
+    return drive_state(bus, ID, enabled)
 
 
 def disable(bus):

@@ -59,7 +59,7 @@ class Motion:
             if self.demand == PINCH:
                 effort = 0.20
             self.effort = effort
-            self.hand = gripper.command(a.bus, gripper.drive_frame(effort), True)
+            self.hand = a.drive(gripper.ID, gripper.drive_frame(effort))
             h = self.hand
             if (
                 abs(h.velocity) > 2.6
@@ -68,6 +68,8 @@ class Motion:
                 or max(h.temperature_mos, h.temperature_rotor) > 50
             ):
                 a.freeze("Gripper guard")
+            if a.late:
+                a.freeze("Timing gripper feedback")
         p, R = a.cell.pose(a.q)
         try:
             clearance(p, R)

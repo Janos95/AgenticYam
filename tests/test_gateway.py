@@ -4,8 +4,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
-from agentic_yam import live, motion
+from agentic_yam import gateway, live, motion
 from agentic_yam.cell import GMAX, TMAX, Cell
 from agentic_yam.gateway import (
     START,
@@ -121,6 +122,42 @@ def test_pose_convention():
         decode("move -455 74 247 20 -20 -10".split(), START, R)
 
 
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_vertical_feedback_and_delta(sign):
+    pitch = sign * 90
+    for roll, yaw in [(0, 0), (60, -60 * sign), (-60, 60 * sign)]:
+        R = orientation(roll, pitch, yaw)
+        assert np.allclose(orientation(*rpy_degrees(R)), R)
+        cmd = f"delta 0 0 0 0 {-20 * sign} 0".split()
+        for axis in np.vstack([np.eye(3), -np.eye(3)]):
+            measured = Rotation.from_rotvec(axis * 0.001).as_matrix() @ R
+            assert np.allclose(decode(cmd, START, measured), decode(cmd, START, R), atol=0.06)
+
+
+def test_vertical_translate_roll_park():
+    c = Cell()
+    q = pose_goal("pre", [-0.32, 0.01, 0.12], 1, R=orientation(0, -90, 0)).q
+    q = route(q, [[-0.32, 0.01, 0.117]])[-1].q
+    assert np.allclose(c.pose(q)[1], orientation(0, -90, 0))
+    q = route(q, [], roll=20)[-1].q
+    assert np.allclose(c.pose(q)[1], orientation(20, -90, 0), atol=1e-5)
+    assert np.allclose(route(q, [START], rest=True)[-1].q, REST)
+
+
+def test_yaw_uses_short_arc_across_wrap(monkeypatch):
+    start = np.r_[START, 0, 0, 179]
+    end = np.r_[START, 0, 0, -179]
+    steps = []
+
+    def segment(cell, q, a, b, name):
+        steps.append(b[5] - a[5])
+        return [Step(name, q, 1)]
+
+    monkeypatch.setattr(gateway, "_segment", segment)
+    gateway._line(None, REST, start, end, "orient")
+    assert steps == [2]
+
+
 def test_pitch_yaw_pivot_and_interrupted_park():
     c = Cell()
     q = prepare()[-1].q
@@ -143,6 +180,25 @@ def test_session_isolation(tmp_path):
     (one / "current.jpg").touch()
     two = live.new_workspace(tmp_path)
     assert one != two and [p.name for p in two.iterdir()] == ["act.py"]
+
+
+def test_stale_request_replies_without_motion(monkeypatch, tmp_path):
+    monkeypatch.setattr(live, "label", lambda *args: None)
+    monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: 10))
+    folder = live.new_workspace(tmp_path)
+    arm = SimpleNamespace(q=REST, t=10, cell=Cell(), resumed_at=9)
+    task = live.Live(arm, SimpleNamespace(latest=b"frame"), tmp_path, None, folder)
+    task.move_request = lambda cmd: pytest.fail("stale command reached motion")
+    task.report("initial", ["view"])
+    old = (folder / "ready").read_text()
+    for sent in [8.9, 10, 10.1, 6]:
+        key = uuid.uuid4().hex
+        view = old if sent == 10 else task.view_id
+        msg = dict(view=view, id=key, cmd=["close"], sent=sent)
+        task.handle(json.dumps(msg))
+        result = json.loads((folder / f"{key}.json").read_text())
+        assert result["error"] == "Stale command"
+        assert (folder / "ready").read_text() != view
 
 
 def test_absolute_wrist_roll_and_return():
@@ -236,20 +292,28 @@ def test_live_loop(monkeypatch, tmp_path):
     class Arm:
         cell = Cell()
         t = 0.0
+        resumed_at = 0.0
+        late = False
         q = REST.copy()
         bus = None
+
+        def drive(self, i, data):
+            assert i == motion.gripper.ID
+            return feedback()
 
         def tick(self, q):
             clock[0] += 0.008
             self.t = now()
             self.q = q.copy()
+            if (workspace / "ready").exists() and task.seq + len(pending) == len(commands):
+                assert (workspace / "next").exists(), "second request slot opened during motion"
             if (
                 (workspace / "ready").exists()
                 and pending
                 and task.seq + len(pending) == len(commands) + 1
             ):
                 key, cmd = pending.pop(0)
-                msg = dict(session=task.session, id=key, cmd=cmd.split(), sent=now())
+                msg = dict(view=task.view_id, id=key, cmd=cmd.split(), sent=now())
                 (workspace / "next").write_text(json.dumps(msg))
 
         def freeze(self, reason):

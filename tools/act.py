@@ -37,13 +37,17 @@ def publish(result=None):
         pass
 
 
+sent = time.monotonic()
 session = root / "ready"
 if not session.is_file():
     raise SystemExit("No running operator session")
 name = uuid.uuid4().hex
 tmp = root / name
-req = dict(session=session.read_text(), id=name, cmd=sys.argv[1:], sent=time.monotonic())
-tmp.write_text(json.dumps(req))
+req = dict(view=session.read_text(), id=name, cmd=sys.argv[1:], sent=sent)
+packet = json.dumps(req).encode()
+if len(packet) > 1024:
+    raise SystemExit("Command too long")
+tmp.write_bytes(packet)
 try:
     os.link(tmp, root / "next")
 except FileExistsError:

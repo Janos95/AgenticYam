@@ -11,12 +11,25 @@ from .path import DOWN, MIN_X, MIN_Y, MIN_Z, REST, VIEW1, Step, pose_goal, verif
 START = np.array([-0.345, 0.074, 0.247])
 MAX_ROLL = 90.0
 ANGLE_LIMITS = np.array([MAX_ROLL, 90.0, 180.0])
+ANGLE_TOL = 0.1  # Degrees. The IK residual alone permits up to 0.086°.
 
 
 def rpy_degrees(R):
     """Base heading, elevation and axial twist, returned in roll/pitch/yaw order."""
-    angles = Rotation.from_matrix(R @ DOWN.T).as_euler("xyz", degrees=True, suppress_warnings=True)
-    return angles * [-1, 1, -1]
+    rotation = Rotation.from_matrix(R @ DOWN.T)
+    roll, pitch, yaw = rotation.as_euler("xyz", degrees=True, suppress_warnings=True) * [-1, 1, -1]
+    if 90 - abs(pitch) <= ANGLE_TOL:
+        # At a pole only roll - sign(pitch) * yaw is observable. Keep all of it,
+        # using yaw for any twist beyond the roll limit.
+        sign = np.sign(pitch)
+        twist = math.remainder(roll - sign * yaw, 360)
+        if abs(twist) >= 180 - ANGLE_TOL:
+            twist = 180
+        roll = np.clip(twist, -MAX_ROLL, MAX_ROLL)
+        pitch, yaw = sign * 90, sign * (roll - twist)
+    elif abs(yaw) >= 180 - ANGLE_TOL:
+        yaw = 180
+    return np.array([roll, pitch, yaw])
 
 
 def roll_degrees(R):
@@ -34,6 +47,10 @@ def orientation(roll, pitch=0.0, yaw=0.0):
     checked_roll(roll)
     if not (-90 <= pitch <= 90 and -180 <= yaw <= 180):
         raise ValueError("Pitch or yaw limit")
+    return _rotation(roll, pitch, yaw)
+
+
+def _rotation(roll, pitch, yaw):
     return Rotation.from_euler("xyz", [-roll, pitch, -yaw], degrees=True).as_matrix() @ DOWN
 
 
@@ -48,12 +65,12 @@ def prepare():
 
 def _segment(cell, q, start, end, name, depth=0):
     """Refine the joint interpolation where a change of approach bends the tip path."""
-    step = pose_goal(name, end[:3], 1, wait=0.10, R=orientation(*end[3:]), seed=q, cell=cell)
+    step = pose_goal(name, end[:3], 1, wait=0.10, R=_rotation(*end[3:]), seed=q, cell=cell)
     length = np.linalg.norm(end[:3] - start[:3])
     if np.max(abs(end[4:] - start[4:])) > 1e-6:
         mid = (start + end) / 2
         pm, rm = cell.pose((step.q + q) / 2)
-        error = Rotation.from_matrix(rm @ orientation(*mid[3:]).T).magnitude()
+        error = Rotation.from_matrix(rm @ _rotation(*mid[3:]).T).magnitude()
         if np.linalg.norm(pm - mid[:3]) > 0.00018 or error > math.radians(0.25):
             if depth >= 5:
                 raise ValueError("Unstable pose interpolation")
@@ -67,8 +84,9 @@ def _segment(cell, q, start, end, name, depth=0):
 
 
 def _line(cell, current, start, end, name):
-    # Follow the specified RPY branch, so opposite rolls pass through neutral.
+    # Roll must pass through neutral. Yaw can cross the ±180 degree seam.
     diff = end - start
+    diff[5] = math.remainder(diff[5], 360)
     n = max(
         1,
         math.ceil(np.linalg.norm(diff[:3]) / 0.067),
@@ -76,7 +94,7 @@ def _line(cell, current, start, end, name):
         math.ceil(np.max(abs(diff[4:])) / 8.0 - 1e-7),
     )
     legs = []
-    for goal in np.linspace(start, end, n + 1)[1:]:
+    for goal in np.linspace(start, start + diff, n + 1)[1:]:
         legs.extend(_segment(cell, current, start, goal, name))
         current = legs[-1].q
         start = goal
@@ -91,7 +109,7 @@ def route(nominal, waypoints, rest=False, roll=None):
     current = nominal.copy()
     p, R = c.pose(current)
     angles = rpy_degrees(R)
-    if abs(angles[0]) > MAX_ROLL + 0.1 and not rest:
+    if abs(angles[0]) > MAX_ROLL + ANGLE_TOL:
         raise ValueError("Unexpected wrist orientation")
     # Tiny IK residuals can otherwise turn a nominal 90 into 90.0000000001.
     start = np.r_[p, np.clip(angles, -ANGLE_LIMITS, ANGLE_LIMITS)]

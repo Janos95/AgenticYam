@@ -73,7 +73,7 @@ def hold(arm, reason, can_recover):
                     and jaw_ref.torque > 0.12
                 ):
                     effort = 0.20
-            hand = gripper.command(arm.bus, gripper.drive_frame(effort), True)
+            hand = arm.drive(gripper.ID, gripper.drive_frame(effort))
             if transfer:
                 transfer.hand = hand
             ok = (
@@ -99,7 +99,7 @@ def hold(arm, reason, can_recover):
         except (OSError, RuntimeError, ValueError):
             ok = False
         was_ready = ready
-        ready = gate.update(now, ok)
+        ready = gate.update(now, ok and not arm.late)
         if ready and now - fresh > 0.5:
             (PANEL / "held.jpg").write_bytes(arm.camera.latest)
             fresh = now
@@ -145,7 +145,7 @@ def hold(arm, reason, can_recover):
         (PANEL / "CAN_RESUME").unlink(missing_ok=True)
         arm.latched = False
         arm.paused += time.monotonic() - started
-        arm.t = time.monotonic()
+        arm.resumed_at = arm.t = time.monotonic()
         label("Checked • " + request)
         if request == "PARK":
             raise ParkRequested

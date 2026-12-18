@@ -15,6 +15,7 @@ import usb.core
 import usb.util
 from gs_usb.constants import CAN_ERR_FLAG, GS_CAN_MODE_LISTEN_ONLY
 from gs_usb.gs_usb import GsUsb
+from i2rt.motor_drivers.utils import DM_DISABLE
 
 # Classic frames, hardware timestamps off. Each RX frame has an all-ones echo ID.
 FRAME = struct.Struct("<IIBBBB8s")
@@ -140,11 +141,17 @@ class MacBus(can.BusABC):
             with contextlib.suppress(queue.Full):
                 self.inbox.put_nowait(None)
 
-    def _check(self):
-        if self.failed is not None:
-            raise can.CanOperationError(f"CAN reader failed: {self.failed}") from self.failed
+    def _check(self, msg=None):
         if self.stop_event.is_set():
             raise can.CanOperationError("CAN bus closed")
+        # A failed reader can never confirm a disable, but still attempt the write.
+        if self.failed is not None and not (
+            msg is not None
+            and msg.arbitration_id in MOTORS
+            and msg.dlc == 8
+            and msg.data == DM_DISABLE
+        ):
+            raise can.CanOperationError(f"CAN failed: {self.failed}") from self.failed
 
     def _recv_internal(self, timeout):
         self._check()
@@ -164,7 +171,7 @@ class MacBus(can.BusABC):
         self._send(msg, timeout)
 
     def _send(self, msg, timeout):
-        self._check()
+        self._check(msg)
         if self.listen:
             raise can.CanOperationError("Listen-only session")
         wait = 0.05 if timeout is None else max(0.0, min(timeout, 0.1))
@@ -172,7 +179,7 @@ class MacBus(can.BusABC):
             slot = self.slots.get(timeout=wait)
         except queue.Empty as exc:
             raise can.CanOperationError("CAN transmit acknowledgements stopped") from exc
-        self._check()
+        self._check(msg)
         self.pending[slot] = True
         packet = FRAME.pack(slot, msg.arbitration_id, msg.dlc, 0, 0, 0, bytes(msg.data))
         try:
