@@ -1,6 +1,6 @@
 # ELP wrist camera
 
-[Download the printable mount](elp-mount.obj) · [Camera software](../README.md#automatic-wrist-exposure)
+[Download the printable mount](elp-mount.obj) · [Camera software](../docs/setup.md#automatic-wrist-exposure)
 
 The bracket fits the YAM linear 4310 gripper and aims the camera toward the fingertips at a 35° tilt. The design uses the **ELP USBFHD01M-L180** fisheye board, 38 × 38 mm with a 27.6 mm square mounting pattern. Check the hole spacing and USB socket position on your board before printing.
 
@@ -24,7 +24,7 @@ Support the arm and disconnect motor power. Check that the fixed plate on the mo
 
 Connect the camera directly to the Mac or a USB hub using its own lead. The capture tool looks for exactly one **HD USB Camera** with USB ID `32e4:9230`. It requests 1920 × 1080 at 30 fps and rotates the wrist image 180°. Other ELP variants can have different identifiers.
 
-After [setup](../README.md), run these commands from the repository root. Allow camera access if macOS prompts you.
+After [setup](../docs/setup.md), run these commands from the repository root. Allow camera access if macOS prompts you.
 
 ```sh
 uv run python -m agentic_yam exposure
@@ -32,4 +32,4 @@ uv run python -m agentic_yam photo
 open captures/wrist.jpg
 ```
 
-Check that both fingertips and a small object between them are in focus. If lighting changes, use the [exposure tracker](../README.md#automatic-wrist-exposure). The mounting angle is a CAD dimension. Calibrate lens distortion and camera pose on the assembled wrist before using pixels for metric positioning.
+Check that both fingertips and a small object between them are in focus. If lighting changes, use the [exposure tracker](../docs/setup.md#automatic-wrist-exposure). The mounting angle is a CAD dimension. Calibrate lens distortion and camera pose on the assembled wrist before using pixels for metric positioning.
