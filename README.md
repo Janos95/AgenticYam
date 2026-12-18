@@ -2,6 +2,8 @@
 
 Apple silicon bring-up for a YAM V1 follower, linear DM4310 gripper, CANable 2.5 Candlelight (160 MHz), and a wrist ELP (32e4:9230). Run from this directory. Requires Xcode command line tools, Homebrew libusb, uv, and ffmpeg for replays.
 
+[Wrist camera and assembly guide](hardware/README.md) · [Printable camera mount (OBJ, mm)](hardware/elp-mount.obj)
+
 ```sh
 uv sync --locked
 make
