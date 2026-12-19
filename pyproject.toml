@@ -11,13 +11,14 @@ dependencies = [
     "i2rt",
     "mink<1.0",
     "mcp>=1.26,<2",
+    "pillow>=10",
 ]
 
 [tool.uv]
 build-constraint-dependencies = ["scikit-build-core<0.10"]
 
 [dependency-groups]
-dev = ["pytest>=8,<10","ruff>=0.10"]
+dev = ["ruff>=0.10"]
 
 [tool.ruff]
 line-length = 100

@@ -1,6 +1,6 @@
 #import <Cocoa/Cocoa.h>
 // Read-only panel views. Neither the camera nor history viewer controls the robot.
-#import <AVFoundation/AVFoundation.h>
+#import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 
 static NSView *surface(NSView *parent, NSRect rect, CGFloat radius) {
@@ -13,42 +13,42 @@ static NSView *surface(NSView *parent, NSRect rect, CGFloat radius) {
     return v;
 }
 
+// Read the same upright JPEG as the controller, off the STOP event loop.
 static void startPreview(NSView *view) {
+    __block double last = 0;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      @autoreleasepool {
-          AVCaptureDevice *camera = nil;
-          for (AVCaptureDevice *dev in [AVCaptureDevice devicesWithMediaType:AVMediaTypeVideo]) {
-              if (![dev.localizedName isEqualToString:@"HD USB Camera"] ||
-                  ![dev.uniqueID.lowercaseString hasSuffix:@"32e49230"])
-                  continue;
-              if (camera)
-                  return;
-              camera = dev;
-          }
-          if (!camera)
-              return;
-          AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:camera error:NULL];
-          AVCaptureSession *session = [AVCaptureSession new];
-          if (!input || ![session canAddInput:input])
-              return;
-          [session addInput:input];
-          if ([session canSetSessionPreset:AVCaptureSessionPreset1920x1080])
-              session.sessionPreset = AVCaptureSessionPreset1920x1080;
-          dispatch_async(dispatch_get_main_queue(), ^{
-            AVCaptureVideoPreviewLayer *preview = [AVCaptureVideoPreviewLayer layerWithSession:session];
-            preview.frame = view.bounds;
-            preview.videoGravity = AVLayerVideoGravityResizeAspect;
-            preview.connection.automaticallyAdjustsVideoMirroring = NO;
-            if (preview.connection.isVideoMirroringSupported)
-                preview.connection.videoMirrored = NO;
-            [preview setAffineTransform:CGAffineTransformMakeRotation(M_PI)];
-            [view.layer addSublayer:preview];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-              [session startRunning];
-            });
-          });
-      }
+        double pts;
+        uint32_t n;
+        while (fread(&pts, sizeof(pts), 1, stdin) && fread(&n, sizeof(n), 1, stdin)
+               && n && n <= 10000000) {
+            @autoreleasepool {
+                NSMutableData *jpeg = [NSMutableData dataWithLength:n];
+                if (fread(jpeg.mutableBytes, 1, n, stdin) != n)
+                    break;
+                CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)jpeg, NULL);
+                if (!src)
+                    continue;
+                NSDictionary *opts = @{(id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                                       (id)kCGImageSourceThumbnailMaxPixelSize: @768};
+                CGImageRef image = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+                CFRelease(src);
+                if (image) {
+                    dispatch_sync(dispatch_get_main_queue(), ^{
+                        if (NSProcessInfo.processInfo.systemUptime - pts < .30) {
+                            view.layer.contents = (__bridge id)image;
+                            last = pts;
+                        }
+                    });
+                    CGImageRelease(image);
+                }
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
     });
+    [NSTimer scheduledTimerWithTimeInterval:.1 repeats:YES block:^(NSTimer *timer) {
+        if (NSProcessInfo.processInfo.systemUptime - last > .30)
+            view.layer.contents = nil;
+    }];
 }
 
 @interface Observation : NSButton

@@ -12,6 +12,10 @@ static void stop(void) {
     int manual = open("MANUAL", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
     if (manual >= 0)
         close(manual);
+    unlink("CAN_GUIDE");
+    unlink("CAN_DISABLE");
+    unlink("GUIDE");
+    unlink("DISABLE");
     unlink("PARK");
     unlink("RESUME");
     unlink("CAN_PARK");
@@ -34,27 +38,45 @@ static void stop(void) {
 }
 @end
 
-@interface ParkButton : NSButton
+@interface RecoveryButton : NSButton
 @property double confirmUntil;
-@property BOOL resume;
+@property(copy) NSString *commandName;
+@property(copy) NSString *caption;
 @end
-@implementation ParkButton
+@implementation RecoveryButton
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
     return YES;
 }
+- (const char *)permission {
+    return [@"CAN_" stringByAppendingString:self.commandName].fileSystemRepresentation;
+}
 - (void)mouseDown:(NSEvent *)event {
-    if (!self.enabled || !latched || access(self.resume ? "CAN_RESUME" : "CAN_PARK", F_OK) != 0)
+    if (!self.enabled || !latched || access(self.permission, F_OK) || access("STOP", F_OK))
         return;
     double now = NSProcessInfo.processInfo.systemUptime;
     if (self.confirmUntil > now && self.confirmUntil - now < 3.6) {
         self.confirmUntil = 0;
-        if (rename("STOP", self.resume ? "RESUME" : "PARK") == 0)
+        if ([self.commandName isEqual:@"GUIDE"] || [self.commandName isEqual:@"DISABLE"]) {
+            rename(self.permission, self.commandName.fileSystemRepresentation);
+        } else if (rename("STOP", self.commandName.fileSystemRepresentation) == 0) {
             latched = NO;
+        }
     } else {
         self.confirmUntil = now + 4;
     }
 }
 @end
+
+static RecoveryButton *button(NSView *parent, NSString *action, NSString *caption) {
+    RecoveryButton *b = [[RecoveryButton alloc] initWithFrame:NSZeroRect];
+    b.bezelStyle = NSBezelStyleRounded;
+    b.commandName = action;
+    b.caption = caption;
+    b.enabled = NO;
+    b.font = [NSFont systemFontOfSize:12];
+    [parent addSubview:b];
+    return b;
+}
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -105,17 +127,11 @@ int main(int argc, char **argv) {
         [body addSubview:b];
         NSView *actions = surface(body, NSMakeRect(22, 122, 364, 46), 10);
         actions.hidden = YES;
-        ParkButton *park = [[ParkButton alloc] initWithFrame:NSMakeRect(6, 3, 176, 40)];
-        park.bezelStyle = NSBezelStyleRounded;
-        park.title = @"Open & Park";
-        park.enabled = NO;
-        [actions addSubview:park];
-        ParkButton *resume = [[ParkButton alloc] initWithFrame:NSMakeRect(182, 3, 176, 40)];
-        resume.bezelStyle = NSBezelStyleRounded;
-        resume.resume = YES;
-        resume.title = @"Resume";
-        resume.enabled = NO;
-        [actions addSubview:resume];
+        RecoveryButton *park = button(actions, @"PARK", @"Open & Park");
+        RecoveryButton *resume = button(actions, @"RESUME", @"Resume");
+        RecoveryButton *guide = button(actions, @"GUIDE", @"Hand Guide");
+        RecoveryButton *disable = button(actions, @"DISABLE", @"Disable at Rest");
+        NSArray *buttons = @[park, resume, guide, disable];
         if (argc > 2 && !strcmp(argv[2], "--test")) {
             [b mouseDown:NSEvent.new];
             if (access("STOP", F_OK) != 0)
@@ -145,7 +161,19 @@ int main(int argc, char **argv) {
             if (access("RESUME", F_OK) != 0 || access("STOP", F_OK) == 0)
                 return 9;
             [b mouseDown:NSEvent.new];
-            return access("STOP", F_OK) != 0 || access("RESUME", F_OK) == 0;
+            if (access("STOP", F_OK) || !access("RESUME", F_OK))
+                return 10;
+            [@"" writeToFile:@"CAN_GUIDE" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            guide.enabled = YES;
+            [guide mouseDown:NSEvent.new];
+            if (!access("GUIDE", F_OK))
+                return 11;
+            guide.confirmUntil = NSProcessInfo.processInfo.systemUptime + 3;
+            [guide mouseDown:NSEvent.new];
+            if (access("GUIDE", F_OK) || access("STOP", F_OK))
+                return 12;
+            [b mouseDown:NSEvent.new];
+            return access("STOP", F_OK) || !access("GUIDE", F_OK);
         }
         [window makeKeyAndOrderFront:nil];
         startPreview(video);
@@ -164,27 +192,31 @@ int main(int argc, char **argv) {
                                                stop();
                                        }
 
-                                       BOOL canPark = latched && access("CAN_PARK", F_OK) == 0;
-                                       BOOL canResume = latched && access("CAN_RESUME", F_OK) == 0;
-                                       resume.enabled = canResume;
-                                       if (!canResume)
-                                           resume.confirmUntil = 0;
-                                       resume.title =
-                                           resume.confirmUntil > NSProcessInfo.processInfo.systemUptime
-                                               ? @"Confirm Resume"
-                                               : @"Resume";
-                                       park.enabled = canPark;
-                                       if (!canPark)
-                                           park.confirmUntil = 0;
-                                       BOOL confirm =
-                                           park.confirmUntil > NSProcessInfo.processInfo.systemUptime;
-                                       park.title = confirm ? @"Confirm Open & Park" : @"Open & Park";
-                                       actions.hidden = !(canResume || canPark);
-                                       static BOOL wasLatched = NO;
-                                       if (latched != wasLatched) {
-                                           wasLatched = latched;
+                                       BOOL guiding = latched && access("GUIDE", F_OK) == 0;
+                                       int count = 0;
+                                       for (RecoveryButton *item in buttons) {
+                                           item.enabled = latched && !guiding && !access(item.permission, F_OK);
+                                           item.hidden = !item.enabled;
+                                           if (!item.enabled)
+                                               item.confirmUntil = 0;
+                                           else
+                                               count++;
+                                       }
+                                       actions.hidden = !count;
+                                       int index = 0;
+                                       for (RecoveryButton *item in buttons) {
+                                           if (!item.enabled) continue;
+                                           BOOL confirm = item.confirmUntil > NSProcessInfo.processInfo.systemUptime;
+                                           item.title = confirm ? [item.caption stringByAppendingString:@"?"] : item.caption;
+                                           CGFloat width = 356.0/count;
+                                           item.frame = NSMakeRect(4 + index++ * width, 3, width, 40);
+                                       }
+                                       static int previous = -1;
+                                       int state = guiding ? 2 : latched;
+                                       if (previous != state) {
+                                           previous = state;
                                            b.attributedTitle = [[NSAttributedString alloc]
-                                               initWithString:latched ? @"STOPPED" : @"STOP"
+                                               initWithString:guiding ? @"STOP GUIDE" : latched ? @"STOPPED" : @"STOP"
                                                    attributes:@{
                                                        NSFontAttributeName :
                                                            [NSFont systemFontOfSize:43
@@ -193,7 +225,7 @@ int main(int argc, char **argv) {
                                                            NSColor.whiteColor
                                                    }];
                                            b.layer.backgroundColor =
-                                               [NSColor colorWithSRGBRed:latched ? .55 : .88
+                                               [NSColor colorWithSRGBRed:latched && !guiding ? .55 : .88
                                                                    green:.025
                                                                     blue:.065
                                                                    alpha:1]

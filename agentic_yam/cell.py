@@ -19,9 +19,16 @@ GMAX = np.array([1.0, 10.0, 9.0, 3.0, 2.0, 1.0])
 TMAX = np.array([4.0, 13.0, 12.0, 4.0, 3.5, 2.5])
 
 
+# The base is mounted 180° from the model's J1 zero, so folded J1 reads near −4°.
+# Shifting the model reference keeps the work area in the same base frame. The bus
+# and joint limits always use raw encoder coordinates, including at startup.
+BASE_OFFSET = -np.pi
+
+
 class Cell:
     def __init__(self):
         self.m = mj.MjModel.from_xml_path(combine_arm_and_gripper_xml(ARM, HAND))
+        self.m.qpos0[0] += BASE_OFFSET
         self.d = mj.MjData(self.m)
         self.limits = self.m.jnt_range[:6].copy()
 

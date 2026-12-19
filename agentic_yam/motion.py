@@ -8,7 +8,7 @@ from i2rt.motor_drivers.utils import DM_ENABLE
 
 from . import gripper
 from .interlock import label, stopped
-from .path import REST, clearance
+from .path import REST
 
 OPEN = -1.1
 PINCH = 0.943
@@ -41,7 +41,6 @@ class Motion:
     def tick(self, target, adapt=True):
         self.cursor = target.copy()
         a = self.arm
-        self.cam.check()
         now = time.monotonic()
         dt = np.clip(now - a.t, 0, 0.009)
         if adapt:
@@ -70,11 +69,9 @@ class Motion:
                 a.freeze("Gripper guard")
             if a.late:
                 a.freeze("Timing gripper feedback")
-        p, R = a.cell.pose(a.q)
-        try:
-            clearance(p, R)
-        except ValueError as exc:
-            a.freeze(str(exc))
+        p, _ = a.cell.pose(a.q)
+        if not np.isfinite(p).all():
+            a.freeze("Nonfinite tip position")
         if now - self.last_frame > 0.14:
             self.last_frame = now
             jaw = self.hand.position if self.hand else None

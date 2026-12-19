@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-from .camera import TOOLS, replay, still
+from .camera import TOOLS, panel, replay, still
 
 
 def sim():
@@ -32,6 +32,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--serial", help="Require a specific CANable serial number")
     sub = cli.add_subparsers(dest="action")
+    sub.add_parser("panel", help="STOP panel, shared wrist camera and auto exposure")
     sub.add_parser("check", help="read live status and run I2RT checks, no repairs")
     sub.add_parser("sim", help="exercise the simulated YAM in MuJoCo, no USB")
     cam = sub.add_parser("photo", help="take a wrist camera photo")
@@ -45,7 +46,9 @@ def main():
     movie = sub.add_parser("replay", help="make a local video from a saved test")
     movie.add_argument("folder", type=Path)
     args = cli.parse_args()
-    if args.action == "sim":
+    if args.action == "panel":
+        panel()
+    elif args.action == "sim":
         sim()
     elif args.action == "exposure":
         from .exposure import track, writer

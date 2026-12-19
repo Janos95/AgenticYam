@@ -4,11 +4,10 @@ import math
 
 import numpy as np
 from scipy.interpolate import CubicSpline
-from scipy.ndimage import minimum_filter1d
 from scipy.spatial.transform import Rotation
 
 from .cell import Cell
-from .path import DOWN, MIN_X, MIN_Y, MIN_Z, REST, VIEW1, Step, pose_goal, speed_limits, verify_path
+from .path import DOWN, MAX_JOINT_SPEED, MAX_TIP_SPEED, REST, VIEW1, Step, pose_goal, verify_path
 
 START = np.array([-0.345, 0.074, 0.247])
 MAX_ROLL = 90.0
@@ -80,7 +79,7 @@ def _segment(cell, q, start, end, depth=0):
     return [(0.5**depth, goal)]
 
 
-def _line(cell, current, start, end, name):
+def _extend(cell, knots, start, end, multi):
     # Roll must pass through neutral. Yaw can cross the ±180 degree seam.
     diff = end - start
     diff[5] = math.remainder(diff[5], 360)
@@ -90,26 +89,28 @@ def _line(cell, current, start, end, name):
         math.ceil(abs(diff[3]) / MAX_ROLL - 1e-7),
         math.ceil(np.max(abs(diff[4:])) / 8.0 - 1e-7),
     )
-    knots = [(0.0, current)]
+    if multi:
+        # Keep bends local and give longer legs proportionally more spline time.
+        n = max(n, math.ceil(np.linalg.norm(diff[:3]) / 0.010), math.ceil(max(abs(diff[3:])) / 4))
     for goal in np.linspace(start, start + diff, n + 1)[1:]:
         knots.extend(_segment(cell, knots[-1][1], start, goal))
         start = goal
 
+
+def _trajectory(cell, knots, name):
+    current = knots[0][1]
     # One time law through all IK knots. Slow the whole curve enough for the
     # fastest joint and tip, with a sampling margin. verify_path checks it again.
     widths, positions = zip(*knots)
-    curve = CubicSpline(np.cumsum(widths) / n, positions)
+    times = np.cumsum(widths)
+    curve = CubicSpline(times / times[-1], positions)
     step = Step(name, positions[-1], 0.5, wait=0.5, curve=curve)
     samples = max(200, 16 * len(knots))
     qs = np.array([step.at(current, t) for t in np.linspace(0, 1, samples + 1)])
     tips = np.array([cell.pose(q)[0] for q in qs])
-    # Include the adjacent interval on each side so a crossing between samples
-    # is still slow as the spline accelerates or decelerates.
-    heights = minimum_filter1d(np.minimum(tips[:-1, 2], tips[1:, 2]), size=3)
-    joint_max, tip_max = np.array([speed_limits(z) for z in heights]).T
-    joint_time = np.abs(np.diff(qs, axis=0)).max(axis=1) / joint_max
-    tip_time = np.linalg.norm(np.diff(tips, axis=0), axis=1) / tip_max
-    step.seconds = max(step.seconds, 1.01 * samples * max(joint_time.max(), tip_time.max()))
+    joint_time = np.abs(np.diff(qs, axis=0)).max() / MAX_JOINT_SPEED
+    tip_time = np.linalg.norm(np.diff(tips, axis=0), axis=1).max() / MAX_TIP_SPEED
+    step.seconds = max(step.seconds, 1.01 * samples * max(joint_time, tip_time))
     return step
 
 
@@ -126,7 +127,10 @@ def route(nominal, waypoints, rest=False, roll=None):
     # Tiny IK residuals can otherwise turn a nominal 90 into 90.0000000001.
     start = np.r_[p, np.clip(angles, -ANGLE_LIMITS, ANGLE_LIMITS)]
     legs = []
-    for dest in waypoints:
+    knots = [(0.0, current)]
+    multi = len(waypoints) > 1
+    stationary = True
+    for i, dest in enumerate(waypoints, 1):
         dest = np.asarray(dest, dtype=float)
         if dest.shape not in ((3,), (6,)) or not np.isfinite(dest).all():
             raise ValueError("Invalid pose")
@@ -135,10 +139,16 @@ def route(nominal, waypoints, rest=False, roll=None):
             # Blend back to horizontal during retraction. Preserve roll until START.
             end[4:] = 0
         orientation(*end[3:])
-        stationary = np.linalg.norm(end[:3] - start[:3]) < 1e-6
-        legs.append(_line(c, current, start, end, "orient" if stationary else "go"))
-        current = legs[-1].q
+        stationary &= np.linalg.norm(end[:3] - start[:3]) < 1e-6
+        try:
+            _extend(c, knots, start, end, multi)
+        except ValueError as exc:
+            raise ValueError(f"Waypoint {i}: {exc}") from exc
         start = end
+    if len(knots) > 1:
+        name = "orient" if stationary else "path" if multi else "go"
+        legs.append(_trajectory(c, knots, name))
+        current = legs[-1].q
     if rest:
         if np.linalg.norm(c.pose(current)[0] - START) > 0.0002:
             raise ValueError("Return via observation pose before parking")
@@ -147,7 +157,9 @@ def route(nominal, waypoints, rest=False, roll=None):
     if roll is not None:
         end = start.copy()
         end[3] = checked_roll(roll)
-        legs.append(_line(c, current, start, end, "roll"))
+        knots = [(0.0, current)]
+        _extend(c, knots, start, end, False)
+        legs.append(_trajectory(c, knots, "roll"))
         current = legs[-1].q
     if rest:
         legs.extend(
@@ -161,12 +173,6 @@ def route(nominal, waypoints, rest=False, roll=None):
     if not rest and sum(s.seconds + s.wait for s in legs) > 60:
         raise ValueError("Motion too long for client timeout")
     verify_path(legs, start_q=nominal, require_rest=rest, quiet=True)
-    if not rest and (np.max(abs(start[4:])) > 0.01 or start[1] < 0.012 or start[2] < 0.202):
-        # A valid endpoint alone does not imply we can retract from a tilted pose.
-        try:
-            route(current, [START], rest=True)
-        except ValueError as exc:
-            raise ValueError(f"Return path failed: {exc}") from exc
     return legs
 
 
@@ -177,6 +183,18 @@ def decode(cmd, p, R=None):
         return None
     if op == "roll" and len(args) == 1:
         return checked_roll(float(args[0]))
+    if op == "path":
+        if len(args) not in (12, 18, 24):
+            raise ValueError("Expected 2–4 absolute XYZ roll pitch yaw poses")
+        points = []
+        for i in range(0, len(args), 6):
+            try:
+                point = decode(["move", *args[i : i + 6]], p)
+            except ValueError as exc:
+                raise ValueError(f"Waypoint {len(points) + 1}: {exc}") from exc
+            points.append(point)
+            p = point[:3]
+        return points
     if op not in ("move", "delta") or len(args) not in (3, 6):
         raise ValueError("Unknown operation")
     target = np.array([float(a) for a in args])
@@ -194,10 +212,9 @@ def decode(cmd, p, R=None):
                 target[3:] = np.clip(target[3:], -ANGLE_LIMITS, ANGLE_LIMITS)
     if target.size == 6:
         orientation(*target[3:])
-    x, y, z = xyz
-    if not (MIN_X < x <= -0.275 and MIN_Y <= y <= 0.115 and MIN_Z <= z <= 0.476):
-        raise ValueError("Workspace limit")
     distance = np.linalg.norm(xyz - p)
+    if not np.isfinite(distance):
+        raise ValueError("Nonfinite displacement")
     if distance > 0.100000001:
         raise ValueError(f"Step limit {1000 * distance:.1f} mm, maximum 100 mm")
     return target

@@ -5,17 +5,22 @@ const r = await tools.mcp__yam__step({action:"view", n:0})
 for (const v of r.content) v.type === "image" ? image(v) : text(v.text)
 
 move X Y Z [ROLL PITCH YAW]
+path X Y Z ROLL PITCH YAW X Y Z ROLL PITCH YAW ...
 delta DX DY DZ [DROLL DPITCH DYAW]
 roll DEGREES
 open
 close
 park
 
-move sets the absolute fingertip midpoint in base mm and optionally all three angles in degrees. delta adds to the measured XYZ and measured angles component by component. Omit all angles to preserve orientation. Negative X is forward, +Y right and +Z up at neutral. Limits in mm are X (-600,-275], Y [-150,115], Z [7,476], maximum displacement 100 per command. The tabletop is Z=0. The midpoint is on the very ends of the fingers. The lowest part of either finger must stay at least 6 mm above the table at every jaw opening. Reach depends on pose and load.
+move sets the absolute fingertip midpoint in base mm and optionally all three angles in degrees. delta adds to the measured XYZ and measured angles component by component. Omit all angles to preserve orientation. Negative X is forward, +Y right and +Z up at neutral. Maximum displacement is 100 mm per leg. The tabletop is Z=0. The midpoint is on the very ends of the fingers. The controller has no XYZ workspace limits, table collision check or automatic slowdown near the surface. Keep the whole arm, gripper and camera clear of the table. Reach depends on pose and load.
+
+Use path for predictable free-space travel. Give 2–4 absolute poses in order, six numbers each, separated by spaces. The controller checks the whole path first, then moves smoothly through the poses with unchanged jaws. Allow clearance for curved corners. You get one observation at the end. Use single moves when you need feedback sooner, especially near contact.
 
 At roll, pitch, yaw = 0, 0, 0 the hand points forward and closes sideways. Positive yaw turns right, positive pitch points up, positive roll turns clockwise looking along the approach. Roll and pitch range from -90 to +90, yaw from -180 to +180, subject to IK and path checks. roll alone sets absolute roll in place. You may rotate with jaws open or closed. The camera turns with the hand. Base axes stay fixed. Check clearance for the full sweep including the camera, lead and anything held.
 
-Replies include tip_mm, roll_deg, pitch_deg, yaw_deg, joint angles q_deg (J1 base through J6 wrist), jaw_rad (larger means more closed) and error. The initial joint_limits_deg lists [min,max] for J1–J6 in that order. A rejected plan reports the failed check and actual pose. The gripper is effort limited. An accepted park reply precedes retraction. park ends the session, opens the jaws at the current position and retracts via the observation pose. Check that releasing there and returning are safe.
+Replies include tip_mm, roll_deg, pitch_deg, yaw_deg, joint angles q_deg (J1 base through J6 wrist), jaw_rad (larger means more closed) and error. The initial joint_limits_deg lists [min,max] for J1–J6 in that order. A rejected plan reports the failed check and actual pose. If present, clamped_deg lists servo targets clipped to joint limits during this action. Use q_deg for the measured angles. The gripper is effort limited. An accepted park reply precedes retraction. park ends the session, opens the jaws at the current position and retracts via the observation pose. Check that releasing there and returning are safe.
+
+A tracking reply means the move started and the rest was cancelled. path_error_deg and servo_error_deg are the planned and corrected joint targets minus the measured angle at interruption. Inspect the new image and settled pose. Choose a different safe motion or stop if uncertain. Never push through resistance.
 
 Physical interaction is an important source of information. You may use gentle, controlled contact with manipulable objects to resolve spatial uncertainty. Observe how objects respond to your actions and update your understanding accordingly.
 

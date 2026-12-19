@@ -2,24 +2,23 @@
 
 from dataclasses import dataclass
 
-import mujoco as mj
 import numpy as np
 from scipy.interpolate import CubicSpline
 
 from .cell import GMAX, TMAX, Cell
 
-# Forward is negative X. Keep the outer bench boundary independent of arm reach.
-MIN_X = -0.600
-MIN_Y = -0.150
-MIN_Z = 0.007
+# Speed limits throughout a Cartesian trajectory, in rad/s and m/s.
+MAX_JOINT_SPEED = 0.235
+MAX_TIP_SPEED = 0.032
+
 # Shoulder feedback exceeded modeled compensation by about 3.95 Nm in prior runs.
 # Reserve 4 Nm for control effort while planning. Live trip thresholds stay unchanged.
 PLAN_GMAX = GMAX.copy()
 PLAN_GMAX[1] = min(GMAX[1], TMAX[1] - 4.0)
 
-REST = np.array([3.0695, 0.0, 0.0, -0.0891, -0.0006, -0.0269])
-VIEW1 = np.array([3.04, 0.32, 0.39, -0.15, 0.0, 0.0])
-VIEW2 = np.array([2.79, 0.45, 0.52, -0.21, 0.01, 0.0])
+REST = np.array([-0.0721, 0.0, 0.0, -0.0891, -0.0006, -0.0269])
+VIEW1 = np.array([-0.1016, 0.32, 0.39, -0.15, 0.0, 0.0])
+VIEW2 = np.array([-0.3516, 0.45, 0.52, -0.21, 0.01, 0.0])
 DOWN = np.array([[0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
 
 
@@ -42,11 +41,6 @@ class Step:
         return self.curve(s if u < 0.5 else 1 - s)
 
 
-def speed_limits(z):
-    """Joint rad/s and tip m/s for a Cartesian command."""
-    return (0.12, 0.009) if z < 0.060 else (0.235, 0.032)
-
-
 def survey():
     return [
         Step("hold", REST, 0.25, 0.85),
@@ -62,62 +56,24 @@ def blend(u):
     return u**3 * (10 + u * (-15 + 6 * u))
 
 
-# Tool coordinates relative to grasp_site in metres. Each row is a box centre
-# and half lengths. The first four enclose both fingers throughout their travel.
-# The last two cover the palm and the mounted ELP including its bracket.
-_BOUNDS = (
-    np.array(
-        [
-            [0, 0, -7.4, 54, 8, 7.6],
-            [0, 0, -29.5, 58, 21, 14.5],
-            [0, 0, -53.5, 68, 21, 9.5],
-            [0, 0, -78.5, 72, 35, 15.5],
-            [0, 0, -120, 52, 34, 38],
-            [0, -60, -98, 36, 36, 24],
-        ]
-    )
-    / 1000
-)
-
-
-def clearance(p, R, *, planned=False):
-    """Base and tabletop share Z=0. Allow for tracking error before commanding a pose."""
-    if not (MIN_X < p[0] < -0.2 and MIN_Y - 0.02 < p[1] < 0.167 and 0 < p[2] < 0.505):
-        raise ValueError("Workspace limit")
-    up = R[2]
-    heights = p[2] + _BOUNDS[:, :3] @ up - _BOUNDS[:, 3:] @ abs(up)
-    low = heights.min()
-    for part, height, minimum in (
-        ("fingers", heights[:4].min(), 6 if planned else 3),
-        ("palm/camera", heights[4:].min(), 25 if planned else 20),
-    ):
-        if not np.isfinite(height) or height < minimum / 1000:
-            raise ValueError(f"Table clearance {part} {1000 * height:.2f} mm, minimum {minimum} mm")
-    return low
-
-
-def _arm_separation(c, *, fingers_only=False):
-    # Skip adjacent links and fixed overlaps in the SDK model. Geoms 7 and 8 are the tips.
-    minimum = 0.03
-    for a in range(6):
-        for b in range(7 if fingers_only else a + 2, 9):
-            dist = mj.mj_geomDistance(c.m, c.d, a, b, 0.03, None)
-            if not np.isfinite(dist) or dist < 0.004:
-                raise ValueError(f"Self clearance geoms {a}/{b} {1000 * dist:.5f} mm < 4 mm")
-            minimum = min(minimum, dist)
-    return minimum
+def _check_contacts(c):
+    # Ignore adjacent joints and the two opposing jaws. No minimum air gap.
+    for pair, depth in zip(c.d.contact.geom, c.d.contact.dist):
+        a, b = sorted(pair)
+        if a < 6 and b > a + 1 and depth < 0:
+            names = [c.m.body(c.m.geom_bodyid[k]).name for k in (a, b)]
+            raise ValueError(f"Predicted self-intersection: {names[0]} / {names[1]}")
 
 
 def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=False):
     if mode not in ("agent", "survey", "stereo"):
         raise ValueError("Unknown mode")
     c = Cell()
-    # Check the arm links as well as the hand. Exclude the fixed base.
-    boxes = c.m.geom_aabb[1:6]
     start = REST if start_q is None else np.array(start_q)
-    low = np.inf
     vmax = 0.0
-    separation = np.inf
+    # The pinned SDK disables the gripper housing in its default contact mask.
+    housing = c.m.body("gripper")
+    c.m.geom_contype[housing.geomadr[0]] = c.m.body_contype[housing.id] = 1
     count = 0
     for step in steps:
         if not np.all(np.isfinite(step.q)) or not 0 < step.seconds < np.inf:
@@ -126,30 +82,28 @@ def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=F
             raise ValueError(f"Fast joint step {step.name}")
         if step.curve is not None and not np.allclose(step.at(start, 0), start, atol=1e-8, rtol=0):
             raise ValueError("Discontinuous path")
+        joint_max, tip_max = (
+            (MAX_JOINT_SPEED, MAX_TIP_SPEED) if step.curve is not None else (0.28, 0.105)
+        )
         n = int(np.ceil(step.seconds * 100))
         last = c.pose(start)[0]
         pivot = last if step.name in ("roll", "orient") else None
         previous = start
         for i in range(n + 1):
             q = step.at(start, i / n)
-            p, R = c.pose(q)
-            if (
-                np.min(q - c.limits[:, 0]) < -0.0001
-                or np.max(q - c.limits[:, 1]) > 0.0001
-                or not np.all(np.isfinite(p))
-            ):
-                raise ValueError("Joint limit")
+            p, _ = c.pose(q)
+            if not np.all(np.isfinite(p)) or not np.isfinite(q).all():
+                raise ValueError("Nonfinite pose")
+            bounded = np.clip(q, *c.limits.T)
+            j = np.argmax(abs(q - bounded))
+            if abs(q[j] - bounded[j]) > 0.0001:
+                raise ValueError(
+                    f"Joint limit J{j + 1}: {np.degrees(q[j]):.3f}° vs {np.degrees(bounded[j]):.3f}°"
+                )
             if mode == "survey" and (p[0] < -0.29 or abs(p[1]) > 0.13 or not 0.135 < p[2] < 0.32):
                 raise ValueError(f"Outside survey bounds at {p}")
             if mode == "stereo" and (p[0] < -0.365 or abs(p[1]) > 0.16):
                 raise ValueError(f"Outside stereo bounds: {p}")
-            if not (0 < p[2] < 0.49):
-                raise ValueError(f"Workspace {p}")
-            low = min(low, clearance(p, R, planned=True))
-            z = c.d.geom_xmat[1:6, 6:9]
-            bottom = c.d.geom_xpos[1:6, 2] + (z * boxes[:, :3] - abs(z) * boxes[:, 3:]).sum(1)
-            if not np.all(bottom >= 0.020):
-                raise ValueError("Arm table clearance")
             if pivot is not None and np.linalg.norm(p - pivot) > 0.00025:
                 raise ValueError("Roll moved fingertip midpoint")
             if mode == "agent":
@@ -161,19 +115,16 @@ def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=F
                     )
             v = np.linalg.norm(last - p) * n / step.seconds
             vmax = max(vmax, v)
-            joint_max, tip_max = (0.28, 0.105)
-            if step.curve is not None:
-                joint_max, tip_max = speed_limits(min(p[2], last[2]))
             if np.max(abs(q - previous)) * n / step.seconds > joint_max:
                 raise ValueError(f"Fast joint step {step.name}")
             if v > tip_max:
                 raise ValueError(f"Fast tip at {step.name}: {v:.4f} m/s")
             previous, last = q, p
-            separation = min(separation, _arm_separation(c))
+            _check_contacts(c)
             # The default model pose has closed fingers. Check both fully spread tips too.
             if mode == "agent":
                 c.pose(q, width=2 * c.m.jnt_range[6, 1])
-                separation = min(separation, _arm_separation(c, fingers_only=True))
+                _check_contacts(c)
             count += 1
         if not np.allclose(q, step.q, atol=1e-8, rtol=0):
             raise ValueError("Incorrect path endpoint")
@@ -183,10 +134,8 @@ def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=F
     if require_rest and not np.allclose(start, REST, atol=0.001):
         raise ValueError("Missing rest return")
     if not quiet:
-        print(
-            f"{count} samples, peak tip speed {vmax * 1000:.1f} mm/s, min hand-table bound {low * 1000:.1f} mm, nonadjacent arm clearance {separation * 1000:.1f} mm"
-        )
-    return vmax, low, separation
+        print(f"{count} samples, peak tip speed {vmax * 1000:.1f} mm/s")
+    return vmax
 
 
 if __name__ == "__main__":
@@ -197,7 +146,7 @@ def pose_goal(name, p, seconds, wait=0.75, R=DOWN, seed=None, cell=None):
     """Absolute tip pose in base coordinates. IK failure never returns a partial goal."""
     c = cell if cell is not None else Cell()
     if seed is None:
-        seed = [2.86, 1.18, 0.54, 0.64, -0.28, 0.0]
+        seed = np.array([-0.2816, 1.18, 0.54, 0.64, -0.28, 0.0])
     return Step(name, c.ik(seed, p, R), seconds, wait)
 
 

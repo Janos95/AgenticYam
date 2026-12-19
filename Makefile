@@ -11,4 +11,4 @@ all: .local/elp .local/wrist .local/stop
 
 .local/stop: tools/stop.m tools/monitor.h
 	@mkdir -p .local
-	clang -O2 -Wall -fobjc-arc -Wno-deprecated-declarations $< -framework Cocoa -framework QuartzCore -framework AVFoundation -framework CoreMedia -o $@
+	clang -O2 -Wall -fobjc-arc -Wno-deprecated-declarations $< -framework Cocoa -framework QuartzCore -framework ImageIO -o $@

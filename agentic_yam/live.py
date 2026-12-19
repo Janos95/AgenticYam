@@ -13,11 +13,11 @@ from pathlib import Path
 
 import numpy as np
 
-from .camera import TOOLS
+from .camera import TOOLS, CameraLost
 from .gateway import START, decode, route, rpy_degrees
 from .interlock import label, stopped
 from .motion import OPEN, PINCH, Motion
-from .recovery import ParkRequested
+from .recovery import TRACKING_LIMIT, ParkRequested, TrackingFault, settled
 
 
 def new_workspace(parent=TOOLS):
@@ -57,6 +57,7 @@ class Live(Motion):
         self.pool = pool
         self.workspace = workspace
         self.seq = 0
+        self.last_move_interrupted = False
 
     def save(self):
         super().save()
@@ -69,9 +70,50 @@ class Live(Motion):
             self.tick(self.nominal)
         return work.result()
 
+    def can_hold(self):
+        a = self.arm
+        return (
+            a.healthy
+            and not a.late
+            and not a.latched
+            and not stopped()
+            and np.all(abs(a.q - np.clip(a.q, *a.cell.limits.T)) <= 0.002)
+        )
+
     def drive(self, steps):
-        for s in steps:
-            self.follow(s)
+        try:
+            for s in steps:
+                self.follow(s)
+        except TrackingFault as fault:
+            # Only a first trim-induced crossing during an operator move can
+            # return control to the agent. Unwind the whole path before holding.
+            a = self.arm
+            lag = self.cursor - a.q
+            if (
+                not self.reversible
+                or self.last_move_interrupted
+                or np.max(abs(lag)) > TRACKING_LIMIT
+                or not self.can_hold()
+            ):
+                raise
+            self.last_move_interrupted = True
+            self.bias.fill(0)
+            self.nominal = self.cursor = a.q.copy()
+            first_p, _ = a.cell.pose(a.q)
+            self.wait(0.5, adapt=False)
+            # A checked frame is < 0.30 s old, so it postdates the interruption.
+            try:
+                if not self.can_hold() or not settled(a, self.nominal, first_p):
+                    raise
+            except CameraLost:
+                raise fault
+            self.nominal = self.cursor = a.q.copy()
+            return dict(
+                joint=f"J{fault.joint + 1}",
+                path_error_deg=round(float(np.degrees(lag[fault.joint])), 2),
+                servo_error_deg=fault.servo_error_deg,
+            )
+        self.last_move_interrupted = False
 
     def hand_is_open(self):
         return (
@@ -84,9 +126,9 @@ class Live(Motion):
         if op == "park":
             if not self.reversible or self.hand is None:
                 raise ValueError("Park unavailable")
-            return self.paths([START], rest=True)
+            return self.paths([START], rest=True), None
         if op == "roll":
-            self.drive(self.paths([], roll=target))
+            return None, self.drive(self.paths([], roll=target))
         elif op == "close":
             if self.demand != OPEN:
                 raise ValueError("Already closed")
@@ -99,8 +141,8 @@ class Live(Motion):
         elif op == "open":
             self.open_jaws()
         elif target is not None:
-            self.drive(self.paths([target]))
-        return None
+            return None, self.drive(self.paths(target if op == "path" else [target]))
+        return None, None
 
     def open_jaws(self):
         self.reversible = False
@@ -123,7 +165,7 @@ class Live(Motion):
                 self.end_hand()
             self.follow(s)
 
-    def report(self, key, cmd, error=None):
+    def report(self, key, cmd, error=None, tracking=None, **extra):
         self.seq += 1
         name = f"action-{self.seq:03}"
         p, R = self.record(name)
@@ -139,7 +181,14 @@ class Live(Motion):
             jaw_rad=round(self.hand.position, 4) if self.hand else None,
             error=error,
             image=key + "-view.jpg",
+            **extra,
         )
+        if tracking:
+            data["tracking"] = tracking
+            data["error"] = f"Move interrupted at {tracking['joint']}. Remaining motion cancelled."
+        if self.arm.clamped_deg:
+            data["clamped_deg"] = self.arm.clamped_deg.copy()
+            self.arm.clamped_deg.clear()
         if key == "initial":
             data["joint_limits_deg"] = np.degrees(self.arm.cell.limits).round(2).tolist()
         # Each immutable reply names its own frame, even if a later request arrives.
@@ -154,7 +203,7 @@ class Live(Motion):
             tmp.write_bytes(contents)
             os.replace(tmp, self.workspace / dest)
         (self.folder / (name + "-result.json")).write_bytes(result)
-        label("Astra • Observing")
+        label("Observing")
 
     def handle(self, packet):
         try:
@@ -162,6 +211,7 @@ class Live(Motion):
             key = uuid.UUID(hex=msg["id"]).hex
         except (KeyError, TypeError, ValueError, AttributeError):
             return  # No usable reply address.
+        self.arm.clamped_deg.clear()
         cmd, sent = msg.get("cmd"), msg.get("sent")
         if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
             return self.report(key, [], "Invalid command")
@@ -173,13 +223,13 @@ class Live(Motion):
             or not now - 3 < sent <= now
         ):
             return self.report(key, cmd, "Stale command")
-        error = None
+        error = tracking = None
         try:
-            park_steps = self.move_request(cmd)
+            park_steps, tracking = self.move_request(cmd)
         except ValueError as exc:
             print("Rejected:", exc, flush=True)
             park_steps, error = None, str(exc) or "Invalid request"
-        self.report(key, cmd, error)
+        self.report(key, cmd, error, tracking)
         self.idle_since = self.clock()
         return park_steps
 

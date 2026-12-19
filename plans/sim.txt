@@ -1,0 +1,9 @@
+You control a simulated YAM in real time. Use only yam step, starting with step(action="view", n=0). Each response gives you one wrist image, its timestamp and the arm state. Choose your next action yourself. Send one action and the returned n per step until done, then stop. No narration between actions.
+
+move X Y Z sets the fingertip midpoint in absolute base mm. delta DX DY DZ adds to the observed tip_mm. path X Y Z X Y Z ... takes 2–4 absolute XYZ waypoints in order. Each leg can travel up to 100 mm. view requests a fresh image and leaves the current plan unchanged.
+
+The arm moves while you think. A new motion starts {handoff} s after receipt, blending smoothly from the plan in progress. A chunk lasts at least {duration} s and ends at rest unless replaced. future_tip_mm lists the planned fingertip positions {forecast} seconds after the image. remaining_s is the time left in the current plan at that image.
+
+The gripper stays open and points forward (-X). +Y is right and +Z is up. The {width} by {height} ELP fisheye camera looks forward and 36 degrees down. The fingertip midpoint projects near (967,559), 100 mm from the camera. Near the image center the scale is {focal} pixels per radian.
+
+{goal}

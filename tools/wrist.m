@@ -5,31 +5,7 @@
 
 @interface Sink : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property(strong) CIContext *context;
-@property BOOL metering;
-@property double nextSample;
 @end
-
-// Camera-only process. Sample the same 180-degree orientation as the wrist JPEG.
-static void meter(CVPixelBufferRef pb, double pts) {
-    if (CVPixelBufferGetWidth(pb) != 1920 || CVPixelBufferGetHeight(pb) != 1080 ||
-        CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA ||
-        CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
-        exit(1);
-    uint8_t luma[108][192];
-    const uint8_t *base = CVPixelBufferGetBaseAddress(pb);
-    size_t stride = CVPixelBufferGetBytesPerRow(pb);
-    for (int y = 0; y < 108; ++y) {
-        const uint8_t *row = base + (1074 - 10 * y) * stride;
-        for (int x = 0; x < 192; ++x) {
-            const uint8_t *p = row + 4 * (1914 - 10 * x);
-            luma[y][x] = (29 * p[0] + 150 * p[1] + 77 * p[2]) >> 8;
-        }
-    }
-    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-    if (fwrite(&pts, sizeof(pts), 1, stdout) != 1 ||
-        fwrite(luma, sizeof(luma), 1, stdout) != 1 || fflush(stdout))
-        exit(1);
-}
 
 @implementation Sink
 - (void)captureOutput:(AVCaptureOutput *)output
@@ -40,13 +16,6 @@ static void meter(CVPixelBufferRef pb, double pts) {
         CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sample);
         if (!pb || !isfinite(pts))
             return;
-        if (self.metering) {
-            if (pts >= self.nextSample) {
-                self.nextSample = pts + .25;
-                meter(pb, pts);
-            }
-            return;
-        }
         CIImage *im = [[CIImage imageWithCVPixelBuffer:pb]
             imageByApplyingOrientation:kCGImagePropertyOrientationDown];
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -62,10 +31,8 @@ static void meter(CVPixelBufferRef pb, double pts) {
 }
 @end
 
-int main(int argc, char **argv) {
+int main(void) {
     @autoreleasepool {
-        if (argc != 1 && (argc != 2 || strcmp(argv[1], "--meter")))
-            return 2;
         AVCaptureDevice *cam = nil;
         for (AVCaptureDevice *dev in [AVCaptureDevice devicesWithMediaType:AVMediaTypeVideo]) {
             if ([dev.localizedName isEqualToString:@"HD USB Camera"] &&
@@ -95,9 +62,7 @@ int main(int argc, char **argv) {
         output.videoSettings =
             @{(id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)};
         Sink *sink = [Sink new];
-        sink.metering = argc == 2;
-        if (!sink.metering)
-            sink.context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates : @NO}];
+        sink.context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates : @NO}];
         [output setSampleBufferDelegate:sink
                                   queue:dispatch_queue_create("wrist", DISPATCH_QUEUE_SERIAL)];
         [session addOutput:output];

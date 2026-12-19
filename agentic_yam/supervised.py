@@ -12,14 +12,58 @@ import numpy as np
 from i2rt.motor_drivers.utils import DM_DISABLE, DM_ENABLE, pack_mit
 
 from . import gripper
-from .camera import Camera
+from .camera import Camera, CameraLost
 from .cell import GMAX, HW, TMAX, Cell
 from .diagnostics import SCALES, FeedbackTimeout, check_idle, drive_state, read_uint, verify
 from .interlock import PANEL, label, latch, stopped
-from .path import REST, Step, blend, stereo, survey, verify_path
+from .path import MAX_TIP_SPEED, REST, Step, blend, stereo, survey, verify_path
+from .recovery import TRACKING_LIMIT, GuidedRest, TrackingFault, clear_actions, hold
 from .transport import MacBus, prefer_interactive
 
 JOINTS = tuple(range(1, 7))
+ALIGN_SECONDS = 1.5
+
+
+def check_support(cell, q, *, startup=False):
+    supported = np.array([-0.0824, 0.0025, 0.0029, -0.0879, -0.0074, -0.0109])
+    tolerance = np.full(6, 0.015)
+    tolerance[[0, 1, 4, 5]] = np.deg2rad(5)
+    if startup:
+        supported[4] = 0.0  # Center swivel tolerance on a straight wrist.
+    if not np.all(abs(q - supported) <= tolerance):
+        raise RuntimeError(f"Unexpected rest pose {q}")
+    tip = cell.pose(q)[0]
+    rest = cell.pose(REST)[0]
+    if startup:
+        # Check the fold independently of sideways base and wrist rotation.
+        # The path check below bounds the actual lateral sweep.
+        offset = np.hypot(np.linalg.norm(tip[:2]) - np.linalg.norm(rest[:2]), tip[2] - rest[2])
+    else:
+        offset = np.linalg.norm(tip - rest)
+    if offset > 0.005:
+        raise RuntimeError(f"Tip {1000 * offset:.1f} mm from rest, maximum 5 mm")
+
+
+def check_agent_start(cell, q):
+    # Raw angles go directly to the motor controller. Never wrap only the measurement.
+    lo, hi = cell.limits[0]
+    if not lo <= q[0] <= hi:
+        raise ValueError(
+            f"Joint limit J1: raw {np.degrees(q[0]):.2f}° outside "
+            f"[{np.degrees(lo):.2f}°, {np.degrees(hi):.2f}°]. Check base before enabling."
+        )
+    check_support(cell, q, startup=True)
+    # Small negative readbacks at the folded stops. Only the initial references
+    # are bounded here. Feedback is always raw and larger errors fail validation.
+    start = q.copy()
+    for j, tolerance in ((1, 0.1), (2, 0.2)):
+        lower = cell.limits[j, 0]
+        if lower - np.deg2rad(tolerance) <= q[j] < lower:
+            start[j] = lower
+    peak = verify_path([Step("align", REST, ALIGN_SECONDS)], start_q=start)
+    if peak > MAX_TIP_SPEED:
+        raise ValueError("Startup alignment too fast")
+    return start
 
 
 def exchange(bus, i, data, enabled):
@@ -45,6 +89,7 @@ class Arm:
         self.transfer = None
         self.camera = None
         self.last_target = q.copy()
+        self.clamped_deg = {}
         self.healthy = False
         self.late = False
         self.paused = 0.0
@@ -88,15 +133,28 @@ class Arm:
             self.late = True
             return drive_state(self.bus, i, True, max(0, self.t + 0.05 - time.monotonic()))
 
-    def tick(self, target, scale=1.0):
+    def tick(self, target, scale=1.0, *, guiding=False):
+        if guiding and not self.latched:
+            raise RuntimeError("Guide outside hold")
+        if not self.latched and self.camera is not None and scale == 1.0:
+            try:
+                self.camera.check()
+            except CameraLost:
+                self.freeze("Camera lost")
+                return
         # Pinned SDK YAM gains and gravity multipliers, zero velocity reference.
         self.cell.pose(self.q)
         tau = self.cell.gravity() * scale
         if not np.all(np.isfinite(tau)) or np.any(abs(tau) > GMAX):
             raise RuntimeError("Gravity estimate invalid")
-        target = np.clip(target, *self.cell.limits.T)
-        if not np.all(np.isfinite(target)) or np.max(abs(target - self.q)) > 0.105:
-            raise RuntimeError("Tracking bound")
+        if not np.isfinite(target).all() or not np.isfinite(self.q).all():
+            raise RuntimeError("Invalid joint state or target")
+        requested = target
+        target = np.clip(requested, *self.cell.limits.T)
+        error = abs(target - self.q)
+        if np.max(error) > TRACKING_LIMIT:
+            j = int(np.argmax(error))
+            raise TrackingFault(j, target[j] - self.q[j])
         t = time.monotonic()
         if not self.latched and stopped():
             self.latched = True
@@ -107,7 +165,11 @@ class Arm:
         self.late = False
         out = []
         for j, i in enumerate(JOINTS):
-            data = bytes(pack_mit(target[j], 0, HW.kp[j], HW.kd[j], tau[j], SCALES[i]))
+            if requested[j] != target[j] and not self.latched:
+                self.clamped_deg[f"J{i}"] = round(float(np.degrees(target[j])), 2)
+            data = bytes(
+                pack_mit(target[j], 0, 0 if guiding else HW.kp[j], HW.kd[j], tau[j], SCALES[i])
+            )
             out.append(self.drive(i, data))
         self.last_target = target.copy()
         self.q = np.array([s.position for s in out])
@@ -130,12 +192,11 @@ class Arm:
         time.sleep(max(0, 0.004 - (time.monotonic() - t)))
 
     def freeze(self, reason):
-        from .recovery import hold
-
         hold(
             self,
             reason,
-            reason.startswith("Timing") or reason in ("STOP requested", "Idle timeout"),
+            reason.startswith("Timing")
+            or reason in ("STOP requested", "Idle timeout", "Camera lost"),
         )
 
     def move(self, start, step, cam, folder):
@@ -147,7 +208,6 @@ class Arm:
             now = time.monotonic()
             u += min(0.009, now - last)
             last = now
-            cam.check()
             target = step.at(start, u / step.seconds)
             self.tick(target)
         p, R = self.cell.pose(self.q)
@@ -160,18 +220,24 @@ class Arm:
 
 
 def run():
+    # --confirmed: the person at the switch confirmed in chat, so no console prompt.
+    confirmed = "--confirmed" in sys.argv
+    if confirmed:
+        sys.argv.remove("--confirmed")
     kind = sys.argv[1] if len(sys.argv) > 1 else "survey"
 
     task = None
+    stream = False
     if len(sys.argv) > 2:
         if (
             kind != "agent"
             or len(sys.argv) != 4
-            or sys.argv[2] != "--task"
+            or sys.argv[2] not in ("--task", "--stream")
             or not sys.argv[3].strip()
         ):
-            raise SystemExit('Expected agent --task "goal"')
+            raise SystemExit('Expected agent --task "goal" or agent --stream "goal"')
         task = sys.argv[3]
+        stream = sys.argv[2] == "--stream"
         print("Operator task:", task)
 
     pool = None
@@ -182,6 +248,9 @@ def run():
         from .gateway import prepare
         from .live import Live, new_workspace, prepare_operator
 
+        if stream:
+            from .stream import Stream as Live
+
         pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
         steps = pool.submit(prepare).result()
     elif kind in ("hold", "survey", "stereo"):
@@ -189,10 +258,13 @@ def run():
         verify_path(steps, mode="survey" if kind == "hold" else kind)
     else:
         raise SystemExit("Expected agent, survey, hold or stereo")
-    if stopped() or not sys.stdin.isatty():
+    if stopped() or not (confirmed or sys.stdin.isatty()):
         raise SystemExit("Stop latched, stale panel or no operator console")
     confirm = kind.upper() if kind == "agent" else "SURVEY"
-    if input(f"{kind} • Base secure, cell clear and at switch? Type {confirm}: ") != confirm:
+    prompt = f"{kind} • Base secure, cell clear and at switch? Type {confirm}: "
+    if confirmed:
+        print(prompt + "confirmed", flush=True)
+    elif input(prompt) != confirm:
         return
     if kind == "agent":
         workspace = new_workspace()
@@ -204,7 +276,9 @@ def run():
     folder = Path("captures") / time.strftime(kind + "-%Y%m%d-%H%M%S")
     folder.mkdir()
     print(folder, flush=True)
-    operator_ready = prepare_operator(workspace, folder, task) if task else None
+    operator_ready = task if stream else None
+    if task and not stream:
+        operator_ready = prepare_operator(workspace, folder, task)
     cell = Cell()
     with Camera().stream() as cam, MacBus(serial) as bus:
         state = check_idle(bus, True)
@@ -216,23 +290,18 @@ def run():
         q = np.array([state[i].position for i in JOINTS])
         opening = state[7].position
         known_hand = abs(opening - 0.94) < 0.06 or (kind == "agent" and abs(opening + 1.023) < 0.06)
-        # This supported pose was measured after the last successful return.
-        # Validate the entire alignment curve before enable, including the actual wrist roll.
-        supported = REST
+        if not known_hand:
+            raise RuntimeError(f"Unexpected gripper position {opening}")
         if kind == "agent":
-            supported = np.array([3.0592, 0.0025, 0.0029, -0.0879, -0.0074, -0.0109])
-        if max(abs(q - supported)) > 0.015 or not known_hand:
+            align_start = check_agent_start(cell, q)
+        elif max(abs(q - REST)) > 0.015:
             raise RuntimeError(f"Unexpected rest pose {q}")
-        if kind == "agent":
-            verify_path([Step("align", REST, 0.9)], start_q=q)
         if stopped():
             raise RuntimeError("Panel not ready")
         (folder / "rest.jpg").write_bytes(cam.latest)
         (folder / "rest.json").write_text(json.dumps(dict(q=q.tolist())))
         arm = Arm(bus, cell, q)
         arm.camera = cam
-        from .recovery import clear_actions
-
         clear_actions()
         gc.collect()
         gc.disable()
@@ -242,11 +311,17 @@ def run():
         try:
             arm.enable()
             try:
+                duration = ALIGN_SECONDS if kind == "agent" else 0.9
                 ramp = time.monotonic()
-                while time.monotonic() - ramp < 0.9:
-                    fraction = blend((time.monotonic() - ramp) / 0.9)
-                    goal = q + fraction * (REST - q) if kind == "agent" else REST
-                    arm.tick(goal, fraction)
+                elapsed = 0.0
+                while elapsed < duration:
+                    elapsed = time.monotonic() - ramp - arm.paused
+                    goal = (
+                        align_start + blend(elapsed / duration) * (REST - align_start)
+                        if kind == "agent"
+                        else REST
+                    )
+                    arm.tick(goal, blend(elapsed / 0.9))
                 transfer = None
                 if kind == "agent":
                     transfer = Live(arm, cam, folder, pool, workspace)
@@ -262,14 +337,20 @@ def run():
                 t = time.monotonic()
                 while time.monotonic() - t < 1.2:
                     arm.tick(REST, 1 - blend((time.monotonic() - t) / 1.2))
+            except TrackingFault as fault:
+                if arm.latched:
+                    raise  # A second fault during hold cannot start another recovery.
+                hold(arm, fault, can_resume=False)
             except Exception as error:
                 if (
                     not arm.latched
                     and max(abs(arm.q - REST)) > 0.055
                     and not isinstance(error, (can.CanError, TimeoutError))
                 ):
-                    arm.freeze(str(error))
+                    hold(arm, str(error), can_resume=False)
                 raise
+        except GuidedRest:
+            label("Supported • Disabling")
         finally:
             try:
                 arm.disable()

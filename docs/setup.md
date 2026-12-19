@@ -12,7 +12,6 @@ uv run python -m agentic_yam check
 uv run python -m agentic_yam exposure
 uv run python -m agentic_yam photo
 uv run python -m agentic_yam bench --camera --seconds 10
-uv run python -m pytest
 ```
 
 - `check` and `bench` expect disabled drives. Their CAN send filter accepts only status requests and register reads. Angles are raw motor angles in rad. The I2RT configuration survey runs with repairs off. An ambiguous adapter selection fails unless a unique `--serial` is given before the command.
@@ -22,15 +21,17 @@ uv run python -m pytest
 
 ## Automatic wrist exposure
 
-With the panel running, start this camera-only command in a separate terminal before the timing check. Keep it running across trials.
+Start the panel once before the timing check and keep it open across trials.
 
 ```sh
-uv run python -m agentic_yam exposure track > .local/exposure.csv
+uv run python -m agentic_yam panel > .local/exposure.csv
 ```
 
-The meter samples the fingertip region and a wider area about four times per second, without changing the full-resolution operator image. It waits for two consistent measurements before adjusting the hardware. The requested values span 0.2–6.2 ms and skip settings with inconsistent brightness on this ELP. The CSV records the camera timestamp, the two brightness percentiles and the previous and next UVC settings in 100 µs units. Exposure can still reach its limit in low light.
+One capture process supplies timestamped 1920×1080 JPEGs to the STOP preview, exposure meter and controller. The controller reads a private local socket. A standalone photo or bench check can also run without the panel. The camera process restarts automatically if the stream stalls or disconnects. The preview blanks after 300 ms without a fresh frame. During supervised motion the controller holds, keeps STOP latched and requires explicit confirmation after two seconds of healthy feedback and fresh frames. Resume may continue the interrupted move. Inspect the entire scene first. The gripper-only test still aborts on camera loss.
 
-When started with a live panel the meter exits if its heartbeat disappears for three seconds. Otherwise it runs until interrupted. Ctrl-C in the meter terminal stops tracking and leaves the last exposure set. Only one process can change exposure through this CLI at a time.
+About four times per second the meter reduces the upright image to 192×108 grayscale. It uses the 80th percentile in a 36×27 patch between the tips and the 90th percentile in a 56×36 patch around them. It increases exposure when these readings are below 165 and 232 respectively. It decreases exposure if the first exceeds 222 or the second reaches 248. Two consecutive readings must agree. This tolerates a small area of clipped daylight. It can still underexpose if a bright window fills the metering area.
+
+The CSV records the timestamp, both readings and previous and requested exposures in 100 µs units. The meter uses discrete steps from 0.2 to 6.2 ms, skipping unreliable settings. It checks the camera mode again after an interruption. For a standalone meter without the panel, use `uv run python -m agentic_yam exposure track`. Only one writer can adjust the camera at a time.
 
 ## Supervised empty-gripper test (moves hardware)
 
@@ -55,19 +56,26 @@ On 2026-12-17, two supervised empty strokes reached –3.990 rad open, +0.927 an
 
 Real hardware, specific to the secured follower, rest support, wrist camera and bench. Inspect the complete workspace and return path before arming. Stay clear and supervise at the power switch. The floating STOP is a software hold that needs working feedback, power and communications. The arm can fall without power. Keep this setup supervised.
 
-MuJoCo contains the robot and gripper. The controller checks sampled paths for selected nonadjacent body clearances, speed, joint limits, workspace and a conservative hand/camera clearance above the table. It cannot detect collisions with objects, people or the payload. The fixed initial observation pose is shared by all trials. The operator chooses every task action from wrist images and feedback, including the measured tip, roll, pitch, yaw, joints and jaw opening.
+MuJoCo contains the robot and gripper. The controller checks sampled paths for predicted self-intersection, speed and joint limits. There is no minimum separation margin. The sampled model can miss contact due to tracking error, unmodeled parts or motion between samples. **Agent mode has no fixed XYZ workspace bounds or table collision check during planning, motion or recovery.** The controller cannot detect collisions with objects, people or the payload. The fixed initial observation pose is shared by all trials. The operator chooses every task action from wrist images and feedback, including the measured tip, roll, pitch, yaw, joints and jaw opening.
 
 - `move X Y Z [ROLL PITCH YAW]` sets an absolute pose. `delta DX DY DZ [DROLL DPITCH DYAW]` adds to the measured position and Euler angles component by component. Supply either all three angles or none. Three-value translations preserve the commanded orientation.
-- Positions use base millimetres and angles use degrees. Neutral is forward (−X) with jaws closing across Y. Positive yaw turns toward +Y, positive pitch points up, positive roll turns the jaw axis from +Y toward −Z at neutral. The rotation matrix is `Rz(-yaw) @ Ry(pitch) @ Rx(-roll) @ DOWN`. Within 0.1° of vertical, feedback and planning treat the hand as vertical. Roll carries the combined twist up to ±90° and yaw carries the rest. Yaw follows the short arc across ±180°. Operator feedback uses `roll_deg`, `pitch_deg`, `yaw_deg` and `q_deg` for J1 through J6. The initial observation includes `joint_limits_deg` from the loaded model. Raw encoder logs remain in radians.
+- `path X Y Z ROLL PITCH YAW X Y Z ROLL PITCH YAW ...` takes two to four absolute poses, six numbers each. Each leg can span up to 100 mm, starting at the measured tip. The planner validates the whole curve before execution. It uses one speed ramp at each end and one final 0.5 s hold. The arm passes through intermediate poses without a requested stop. Allow room for curvature on either side of a bend. The jaws keep their current command throughout. Use separate actions for contact or when an intermediate image is needed. STOP still interrupts motion.
+- Positions use base millimetres and angles use degrees. Neutral is forward (−X) with jaws closing across Y. Positive yaw turns toward +Y, positive pitch points up, positive roll turns the jaw axis from +Y toward −Z at neutral. The rotation matrix is `Rz(-yaw) @ Ry(pitch) @ Rx(-roll) @ DOWN`. Within 0.1° of vertical, feedback and planning treat the hand as vertical. Roll carries the combined twist up to ±90° and yaw carries the rest. Yaw follows the short arc across ±180°. Operator feedback uses `roll_deg`, `pitch_deg`, `yaw_deg` and `q_deg` for J1 through J6. The initial observation includes `joint_limits_deg` from the loaded model. If a servo target is clipped during an action, `clamped_deg` reports the affected joints and their commanded bounds. This does not imply physical contact with an end stop. Raw encoder logs remain in radians.
 - `roll DEGREES` sets roll alone at the current nominal tip. Pose changes work with the hand open or closed. The wrist camera follows the tool. Check the entire sweep, including any payload, fingers, camera and USB lead. There is no scene collision model.
-- The planner interpolates XYZ and angles, solves each pose from the preceding joint configuration, and subdivides turns with excessive midpoint error. A cubic spline passes through the solved joint positions with a smooth speed ramp at each end of the command. The servo and path checker use the same curve. The checker samples at least 100 times per second of planned motion with both closed and fully open fingertip geometry. The controller holds for 0.5 seconds after the command before reporting the wrist view. The gripper timing is unchanged. Tilted moves also get an offline return-path check before motion. These checks do not predict contact with external objects.
+- The planner interpolates XYZ and angles, solves each pose from the preceding joint configuration, and subdivides turns with excessive midpoint error. A cubic spline passes through the solved joint positions with a smooth speed ramp at each end of the command. The servo and path checker use the same curve. The checker samples at least 100 times per second of planned motion with both closed and fully open fingertip geometry. The controller holds for 0.5 seconds after the command before reporting the wrist view. The gripper timing is unchanged. These checks do not predict contact with external objects.
 - `park` plans the return before releasing anything. It opens the jaws in place, verifies opening, levels the hand while retracting to the initial observation position, resets roll there and returns to the support. Any load can drop at the starting location. STOP by itself does not request opening.
 
-The base sits directly on the flat tabletop at Z = 0. Commands accept Y from −150 to 115 mm and Z from 7 to 476 mm, subject to pose and path checks. The planner requires 6 mm below the full finger envelope and 25 mm below the palm and camera. The corresponding live hold thresholds are 3 and 20 mm. These distances come from the arm model and joint feedback. They do not account for surface irregularities, mounting error, the USB cable or objects in the jaws. Below 60 mm the Cartesian limits are 9 mm/s and 0.12 rad/s. Above that height they are 32 mm/s and 0.235 rad/s. The planner checks both endpoints of each sample interval and its neighbors and chooses one duration that meets all local limits. The speed ramp stays smooth across the threshold. Recheck the table height if the mount changes.
+The tabletop is at Z = 0 in this setup. A command can pass validation even if it takes the tool below the tabletop. Check the entire sweep before moving or parking. Each Cartesian leg is limited to 100 mm of displacement. The planner uses the same speed limits at every height, 32 mm/s at the fingertip midpoint and 0.235 rad/s per joint. There is no automatic slowdown near the table.
 
-Forward reach varies with height and lateral position. The bench boundary is X > −600 mm. Before motion, each sampled pose must fit the gravity compensation limits. For the shoulder, the planner reserves 4 N·m of the 13 N·m feedback limit for other control effort, leaving 9 N·m for modeled compensation. This margin comes from prior motion logs and does not predict contact forces. The live 10 N·m compensation and 13 N·m feedback limits remain in effect.
+Before motion, each sampled pose must fit the gravity compensation limits. For the shoulder, the planner reserves 4 N·m of the 13 N·m feedback limit for other control effort, leaving 9 N·m for modeled compensation. This margin comes from prior motion logs and does not predict contact forces. The live 10 N·m compensation and 13 N·m feedback limits remain in effect.
 
-Start the panel with `.local/stop .local/panel` using an existing private panel directory. Never clear a stop flag to start motion. To launch the operator automatically after the first observation, set `TASK` to the goal and run the following from the repository root in a dedicated terminal.
+The base is mounted 180° from the model's J1 zero, so the folded J1 reads near −4°. The model reference is rotated to match. Encoder values and motor limits stay raw. Verify the whole sweep before enabling.
+
+For agent startup, place the folded arm on its usual support. The tip must match the rest radius and height within 5 mm combined. J1, J2 and J6 allow 5° from the supported pose, J5 allows 5° from straight and J3 and J4 allow 0.015 rad from support. The raw base reading must be within its modeled limits. The controller never adds a turn to an encoder reading. At the folded stops, J2 and J3 may read up to 0.1° and 0.2° below zero respectively. Only the starting command is clipped to zero. Feedback stays raw.
+
+The controller checks the full 1.5 s alignment to rest before enabling the drives, including the lateral sweep and a 32 mm/s tip speed limit. The support must permit this motion. Verify support, clearance and cable slack in person. Hand Guide still requires the original fixed rest check for disabling.
+
+Start the [panel and camera](#automatic-wrist-exposure) first. Never clear a stop flag to start motion. To launch the operator automatically after the first observation, set `TASK` to the goal and run the following from the repository root in a dedicated terminal.
 
 ```sh
 uv run python -m agentic_yam.supervised agent --task "${TASK:?Set TASK for this run}"
@@ -83,7 +91,9 @@ The first `step(action="view", n=0)` reads the latest observation without reques
 
 Each run saves `mcp.jsonl` with monotonic timestamps in seconds. Subtract an observation’s `t` from the next command’s `t` with the same `n` to measure the gap between steps. This includes transport, image processing and model time. Commands that fail before returning an observation have only a command entry.
 
-A rejected plan returns the failed check, including whether the return path failed. An IK error can include an estimated out-of-range joint angle at an intermediate point. This estimate is diagnostic only. A rejected command never uses the estimate as a target.
+A rejected plan reports the failed check. Ordinary moves only validate the requested motion. If the agent requests `park` and the return fails validation, the arm holds its position and jaw command. The agent can then move to another pose and request `park` again. An IK error can include an estimated out-of-range joint angle at an intermediate point. This estimate is diagnostic only. A rejected command never uses the estimate as a target.
+
+If friction correction takes a servo target beyond 0.105 rad (about 6°) of measured position while the planned path is still within that bound, the first such operator move ends immediately. The controller discards the remaining path, clears the correction and holds the measured pose for 0.5 seconds with the jaw command unchanged. With healthy feedback, a settled arm and a fresh frame, the operator gets a new observation. Its `tracking` field identifies the joint and gives signed planned and corrected errors in degrees at interruption (target minus measurement). The next move starts from the settled pose. No command is retried automatically.
 
 Manual STOP and a 100 second idle timeout both require operator action. After two healthy seconds, the panel can offer Resume and, during the operating phase with settled jaws, Open & Park. Confirm only after inspecting the scene. Console recovery is limited to a timing hold. Park returns via the observation pose with the jaws open. It has no object avoidance. Wait for the terminal to confirm all drives disabled.
 
@@ -91,6 +101,66 @@ If a setpoint reply misses its deadline, the controller uses the remaining time 
 
 Render an existing run offline with `uv run python tools/replay_arm.py captures/agent-YYYYMMDD-HHMMSS`. The recording preserves the time between samples, including frozen frames during a hold. It buffers up to 1,450 frames. Action snapshots and measurements are stored separately.
 
+### Hand Guide
+
+Only the person at the panel can request this mode during a controlled hold. It requires two seconds of healthy motor feedback and panel heartbeat. The camera can be offline. A tracking fault outside an operator move, excessive path error, failure to settle, or another tracking fault before a successful arm move ends the task and triggers a hold at the measured pose. Only **Hand Guide** can become available after the recheck. **Resume** and **Open & Park** stay locked. A late reply or unhealthy reading resets the two-second timer. Missing motor feedback, a motor fault or a failed controller cannot be recovered this way. Hand Guide never enables disabled drives.
+
+If a joint fell behind, inspect the arm and camera lead from outside the sweep first. Do not engage Hand Guide against a snag or obstruction. A successful recheck cannot verify that the mechanism is free.
+
+Keep the power switch accessible, support the arm, empty the gripper and keep fingers clear of joints. Click **Hand Guide** twice to confirm. Gravity compensation and damping remain active, position stiffness goes to zero, and the gripper retains its hold. The arm can drift. Move slowly. **STOP GUIDE** returns to a powered hold at the measured pose. A missed heartbeat, excess speed or unhealthy cycle also ends guiding. Feedback loss can still cause the arm to fall.
+
+Guiding cancels the interrupted task. Resume and automatic park stay unavailable. After placing the arm on the support, press **STOP GUIDE**. Near rest, with stable feedback, confirm **Disable at Rest** twice. The pose check cannot detect actual support. Wait for confirmation that all drives are disabled. STOP remains latched.
+
 ### Floating panel
 
-The live ELP preview remains on while the panel runs. The last three commands are ordered left to right. A pending tile shows dots until the client receives its result. Hold a thumbnail to see the wrist frame. Each reply has its own 1920×1080 JPEG. The panel and the model receive the same frame. The live preview runs independently of the controller's timestamp checks. The stop is software only.
+The live ELP preview remains on while the panel runs. The last three commands are ordered left to right. A pending tile shows dots until the client receives its result. Hold a thumbnail to see the wrist frame. Each reply has its own 1920×1080 JPEG. The panel and the model receive the same frame. The preview and controller independently check the source timestamps. The stop is software only.
+
+### Sphere tracking in simulation
+
+With Codex CLI signed in, run `.venv/bin/python -m agentic_yam.sphere --seconds 60`.
+Pass the printed folder to `.venv/bin/python -m agentic_yam.replay_sphere FOLDER`
+to render a real-time video with FFmpeg. These commands use no physical devices.
+
+The [scene](../agentic_yam/sphere.py) supplies the goal “Follow the red sphere.”
+and renders one wrist image per observation. Sol 6.2 Ultrafast chooses every
+waypoint using the [simulation instructions](../plans/sim.txt). It gets the
+image, timestamps, measured fingertip position, remaining motion and future
+fingertip positions on its own plan. It gets no sphere measurements or motion
+schedule. The replay computes tracking error after the run.
+
+The [operator](../agentic_yam/sim.py) accepts `move`, `delta`, `path` and `view`.
+The [motion controller](../agentic_yam/tracking.py) converts XYZ waypoints to
+joint motion. It preserves position, velocity and acceleration at a handoff
+85 ms after each accepted motion request. Only explicit waypoints change the
+destination. A view request leaves the plan alone. Without another command
+the arm holds the final waypoint.
+
+Use `--target-speed 1` for the original orbit (default 2×), `--reverse-at 32`
+to reverse the sphere at 32 s, or `--baseline` for the original speed, timing
+and medium effort. The default effort is low.
+
+The simulated [ELP fisheye](https://www.elpcctv.com/180-degree-fisheye-lens-full-hd-1080p-usb-camera-module-usb20-ov2710-color-sensor-mjpeg-p-206.html)
+uses an approximate fit to recorded images and the printed mount, about
+194° horizontal by 121° vertical. Each request samples the latest available
+frame on a 30 Hz clock with a 64 ms camera delay. The bench and lighting are
+synthetic. Exposure changes and dropped frames are unmodeled.
+
+MuJoCo steps at 500 Hz with a 200 Hz position loop, SDK gains and load
+and friction estimates from recorded runs. The faster simulation plans up to
+64 mm/s and 0.25 rad/s. These are reference speeds. Actual simulated joint
+motion can lag or overshoot. The experiment covers free-space tracking only.
+It omits contact, cable drag and drive faults. It leaves the hardware controller
+unchanged.
+
+
+## Supervised streaming trial
+
+With the panel running, use
+`uv run python -m agentic_yam.supervised agent --stream "Follow the red ball."`.
+Keep everyone and the target outside full reach, and supervise at the physical power switch. Confirming `AGENT` moves the arm to the observation pose and opens the jaws. Wait for the holding message. Enter `GO` to start Sol 6.2 Ultrafast, or `PARK` to return without launching it.
+
+Without a terminal, add `--confirmed` once the person at the switch has confirmed, and write `GO` or `PARK` to `.local/panel/console`, for example `echo GO > .local/panel/console`. Each attempt logs to `sol-N.txt` and `sol-N.log` in the capture folder.
+
+Sol can replace the remaining motion in a 90 × 90 mm vertical square at fixed depth. The model gets 30 seconds from GO to issue commands. The final accepted motion can finish after that. Then the arm holds for another `GO` or `PARK`. Enter `PARK` to finish the current motion and return to the support. PARK is not an emergency stop. Wait for confirmation that all drives are disabled.
+
+If the camera drops while waiting for GO, the controller holds. Once the feed recovers and the panel recheck passes, inspect the workspace before confirming Resume. This returns to waiting for a fresh GO. A stop after GO ends that attempt and its Sol process. After Resume, enter `GO` for a new attempt. No pending trajectory carries over.
