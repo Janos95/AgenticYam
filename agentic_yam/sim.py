@@ -15,7 +15,9 @@ from .tracking import destinations, plan
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def launch(folder, effort, prompt, *, workspace=None, name="sol"):
+def launch(
+    folder, effort, prompt, *, workspace=None, name="sol", model="gpt-6.2-sol", tier="ultrafast"
+):
     workspace = workspace or folder / "agent"
     server = (
         f"mcp_servers.yam={{command='{sys.executable}',args=['-I','{ROOT}/tools/act.py'],"
@@ -34,11 +36,11 @@ def launch(folder, effort, prompt, *, workspace=None, name="sol"):
                 "-s",
                 "read-only",
                 "-m",
-                "gpt-6.2-sol",
+                model,
                 "-c",
                 f'model_reasoning_effort="{effort}"',
                 "-c",
-                'service_tier="ultrafast"',
+                f'service_tier="{tier}"',
                 "--disable",
                 "memories",
                 "--disable",

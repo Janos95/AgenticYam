@@ -15,6 +15,10 @@ from mcp.types import CallToolResult, ImageContent, TextContent
 from PIL import Image
 
 server = FastMCP("yam", log_level="WARNING")
+# This operator's last reply. Several operators can share one controller, so each
+# answers its own latest frame rather than the newest frame overall.
+LAST = {}
+LOCK = asyncio.Lock()
 
 
 def stamp(event, n, **fields):
@@ -46,9 +50,16 @@ async def request(view, cmd):
     tmp = Path(key)
     tmp.write_bytes(packet)
     try:
-        os.link(tmp, "next")
-    except FileExistsError:
-        raise RuntimeError("Controller already has a pending action") from None
+        # Another operator's command may hold the slot for a moment.
+        until = time.monotonic() + 0.5
+        while True:
+            try:
+                os.link(tmp, "next")
+                break
+            except FileExistsError:
+                if time.monotonic() > until:
+                    raise RuntimeError("Controller already has a pending action") from None
+                await asyncio.sleep(0.003)
     finally:
         tmp.unlink()
     publish(key, cmd, "pending")
@@ -58,10 +69,10 @@ async def request(view, cmd):
         if time.monotonic() > until or not Path("ready").exists() and not reply.exists():
             publish(key, cmd, "rejected")
             raise RuntimeError("No reply. Stop and check status.")
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.003)
     data = json.loads(reply.read_text())
     publish(key, cmd, "rejected" if data["error"] else "done")
-    return data
+    return key, data
 
 
 def shrink(jpeg):
@@ -80,16 +91,25 @@ def shrink(jpeg):
 @server.tool()
 async def step(action: str, n: int) -> CallToolResult:
     """Start with view and n=0. Then send one action with the last observation number n."""
+    if LOCK.locked():
+        raise RuntimeError("One step at a time. No command sent.")
+    async with LOCK:
+        return await answer(action, n)
+
+
+async def answer(action, n):
     stamp("command", n, action=action)
     ready = Path("ready")
     if not ready.is_file():
         raise RuntimeError("No running operator session")
-    view = ready.read_text()
-    data = json.loads(Path(view + ".json").read_text())
-    if (action, n) != ("view", 0):
-        if n != data["n"]:
+    if (action, n) == ("view", 0):
+        view = ready.read_text()
+        data = json.loads(Path(view + ".json").read_text())
+    else:
+        if n != LAST.get("n"):
             raise ValueError("Stale observation number. No command sent.")
-        data = await request(view, action.split())
+        view, data = await request(LAST["view"], action.split())
+    LAST.update(view=view, n=data["n"])
     frame = shrink(Path(data.pop("image")).read_bytes())
     result = CallToolResult(
         content=[
