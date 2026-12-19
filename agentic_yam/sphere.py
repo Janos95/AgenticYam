@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image
 
 from . import fisheye, sim
-from .cell import ARM, HAND, Cell, combine_arm_and_gripper_xml
+from .cell import ARM, BASE_OFFSET, HAND, Cell, combine_arm_and_gripper_xml
 from .tracking import Follower
 
 ROOT = sim.ROOT
@@ -63,7 +63,9 @@ def display_model():
             contype=0,
             conaffinity=0,
         )
-    return spec.compile()
+    m = spec.compile()
+    m.qpos0[0] += BASE_OFFSET  # The same turned mount as Cell.
+    return m
 
 
 class View:

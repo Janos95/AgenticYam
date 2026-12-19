@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
-from run import T0, ball_at  # noqa: E402,F401
+from run import tip_goal as ball_at  # noqa: E402
 
 root = Path(sys.argv[1])
 rows = [json.loads(line) for line in open(root / "capture/timing.jsonl")]
