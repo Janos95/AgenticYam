@@ -27,11 +27,12 @@ SPEEDS = (0.8, 0.15)
 FLOOR = 0.150  # Lowest fingertip height in m, above the bench.
 SEGMENT = 0.020  # Subdivide long moves so the path stays in the depth plane.
 CONSOLE = PANEL / "console"  # GO or PARK, written by anyone who can start the run.
-# Parallel operators, started STAGGER s apart. Sol uses the ultrafast tier.
-OPERATORS = int(os.getenv("YAM_OPERATORS", "11"))  # About 10 Hz with Sol ultrafast.
-MODEL = os.getenv("YAM_MODEL", "gpt-6.2-sol")
-TIER = "ultrafast" if "sol" in MODEL else "priority"
-STAGGER = 0.3
+# Parallel operators, started STAGGER s apart. Astra on the normal tier takes about
+# 1.7 s per step, so 16 give about 10 Hz at the lowest plan usage per command.
+OPERATORS = int(os.getenv("YAM_OPERATORS", "16"))
+MODEL = os.getenv("YAM_MODEL", "gpt-6.3-astra")
+TIER = os.getenv("YAM_TIER", "default")  # default, fast or ultrafast (Sol only).
+STAGGER = 0.1
 
 
 def console_words():
