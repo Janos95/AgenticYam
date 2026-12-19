@@ -1,4 +1,4 @@
-"""Supervised, fixed-depth waypoint streaming. No visual target estimation."""
+"""Supervised, fixed-depth waypoint streaming. Sol samples frames while the arm moves."""
 
 import json
 import select
@@ -19,6 +19,11 @@ from .tracking import hold, plan
 
 HANDOFF = 0.20
 TRIAL = 30.0
+# Streaming speed caps, joint rad/s and tip m/s. The servo adds velocity feedforward
+# and its 1.25 rad/s measured-speed guard stays in force.
+SPEEDS = (0.8, 0.15)
+FLOOR = 0.150  # Lowest fingertip height in m, above the bench.
+SEGMENT = 0.020  # Subdivide long moves so the path stays in the depth plane.
 CONSOLE = PANEL / "console"  # GO or PARK, written by anyone who can start the run.
 
 
@@ -47,24 +52,27 @@ def waypoints(cmd, observed):
     yz = np.array(cmd[1:], float).reshape(-1, 2) / 1000
     if cmd[0] == "delta":
         yz += observed[1:]
-    if not np.isfinite(yz).all() or np.max(abs(yz - START[1:])) > 0.045001:
-        raise ValueError("Outside Y 29–119, Z 202–292 mm")
+    if not np.isfinite(yz).all():
+        raise ValueError("Invalid waypoint")
+    if np.min(yz[:, 1]) < FLOOR:
+        raise ValueError(f"Below Z {FLOOR * 1000:.0f} mm")
     return [np.r_[START[0], p] for p in yz]
 
 
 def checked_plan(previous, splice, points):
     cell = Cell()
     p = cell.pose(previous.state(splice)[0])[0]
+    dense = []
     for dest in points:
-        if np.linalg.norm(dest - p) > 0.040001:
-            raise ValueError("40 mm maximum from planned handoff or prior waypoint")
+        n = max(1, int(np.ceil(np.linalg.norm(dest - p) / SEGMENT)))
+        dense += [p + (dest - p) * (k / n) for k in range(1, n + 1)]
         p = dest
-    # The normal-speed curve passes the physical controller's full path check.
-    chunk = plan(cell, previous, splice, points, pace=1, minimum=1.8)
+    # The curve passes the physical controller's full path check at streaming speed.
+    chunk = plan(cell, previous, splice, dense, minimum=0.25, speeds=SPEEDS, leg_floor=0.0)
     for q in chunk.curve(np.linspace(0, chunk.seconds, 2 + int(chunk.seconds * 100))):
         tip, _ = cell.pose(q)
-        if not np.all(abs(tip - START) <= [0.003, 0.05, 0.05]):
-            raise ValueError("Path leaves the motion plane")
+        if abs(tip[0] - START[0]) > 0.003 or tip[2] < FLOOR - 0.003:
+            raise ValueError("Path leaves the depth plane or goes below the floor")
     return chunk
 
 
@@ -95,10 +103,14 @@ class Stream(Live):
         attempt = 0
         last = self.clock()
         pending = None
+        late = None
+        timing = None
+        splice = 0.0
         idle = last
         elapsed = 0.0
         print("UNPARKED • Holding for GO or PARK", self.workspace, flush=True)
         label("Holding • Awaiting GO")
+        (self.workspace / "image_size").write_text("640 360")
 
         def start_operator(n, resumed_at):
             # Reread the prompt on every GO so edits apply to the next attempt.
@@ -111,10 +123,13 @@ class Stream(Live):
 
         while True:
             now = self.clock()
-            elapsed += min(0.009, max(0, now - last))
+            dt = max(0, now - last)
+            step = min(0.009, dt)
+            elapsed += step
             last = now
-            self.nominal = chunk.state(elapsed)[0]
-            self.tick(self.nominal)
+            self.nominal, velocity, _ = chunk.state(elapsed)
+            # Trajectory time runs slow after a late cycle, so scale the feedforward to match.
+            self.tick(self.nominal, velocity=velocity * (step / dt if dt > 0 else 0.0))
             if self.arm.resumed_at != allowed:
                 # A stop invalidates the attempt, its request and the remaining path.
                 end(self.sol)
@@ -122,6 +137,7 @@ class Stream(Live):
                 chunk = hold(self.nominal)
                 allowed = self.arm.resumed_at
                 pending = None
+                late = None
                 started = None
                 finished = requested_park
                 (self.workspace / "ready").unlink(missing_ok=True)
@@ -133,8 +149,8 @@ class Stream(Live):
                 print(status, flush=True)
                 continue
             p = self.arm.cell.pose(self.arm.q)[0]
-            if not np.all(abs(p - START) <= [0.023, 0.070, 0.070]):
-                self.arm.freeze("Measured position outside streaming bounds")
+            if abs(p[0] - START[0]) > 0.023 or p[2] < FLOOR - 0.010:
+                self.arm.freeze("Measured position outside the depth plane or below the floor")
             for word in console_words():
                 if word == "PARK":
                     requested_park = finished = True
@@ -166,54 +182,74 @@ class Stream(Live):
                 continue
             if started is None or finished:
                 continue
-            if pending is None and channel.exists():
-                if channel.stat().st_size > 1024:
-                    self.arm.freeze("Invalid command packet")
-                    continue
-                msg = json.loads(channel.read_bytes())
-                key = uuid.UUID(hex=msg["id"]).hex
-                cmd = msg["cmd"]
-                error = None
-                splice = elapsed + HANDOFF
-                done = now - started >= TRIAL
-                stale = (
-                    msg["view"] != self.view_id
-                    or msg["sent"] < allowed
-                    or not 0 <= time.monotonic() - msg["sent"] < 1
-                )
-                if cmd == ["stop"]:
-                    latch()
-                    continue
-                if stale:
-                    error = "Stale command"
-                elif not isinstance(cmd, list) or not all(isinstance(w, str) for w in cmd):
-                    error = "Invalid command"
-                elif not done and cmd != ["view"]:
-                    try:
-                        points = waypoints(cmd, observed)
-                        pending = self.pool.submit(checked_plan, chunk, splice, points)
-                    except ValueError as exc:
-                        error = str(exc)
-            elif pending is None:
-                continue
-            if pending is not None:
-                if elapsed < splice:
-                    continue
+            if pending is not None and elapsed >= splice:
+                # Splice the planned path in, or record why it was dropped.
                 if not pending.done() or elapsed - splice > 0.010 or now - started >= TRIAL:
                     pending.cancel()
-                    error = "Missed handoff"
+                    late = "Missed handoff"
                 else:
                     try:
                         chunk = pending.result()
                     except ValueError as exc:
-                        error = str(exc)
+                        late = str(exc)
+                timing.update(applied=late is None, error=late, spliced=time.monotonic())
+                self.log_timing(timing)
                 pending = None
+            if pending is not None or not channel.exists():
+                continue
+            if channel.stat().st_size > 1024:
+                self.arm.freeze("Invalid command packet")
+                continue
+            msg = json.loads(channel.read_bytes())
             channel.unlink(missing_ok=True)
+            key = uuid.UUID(hex=msg["id"]).hex
+            cmd = msg["cmd"]
+            if cmd == ["stop"]:
+                latch()
+                continue
+            error = None
+            done = now - started >= TRIAL
+            stale = (
+                msg["view"] != self.view_id
+                or msg["sent"] < allowed
+                or not 0 <= time.monotonic() - msg["sent"] < 1
+            )
+            timing = dict(
+                id=key, cmd=" ".join(map(str, cmd)), sent=msg["sent"], received=time.monotonic()
+            )
+            if stale:
+                error = "Stale command"
+            elif not isinstance(cmd, list) or not all(isinstance(w, str) for w in cmd):
+                error = "Invalid command"
+            elif not done and cmd != ["view"]:
+                try:
+                    points = waypoints(cmd, observed)
+                    splice = elapsed + HANDOFF
+                    pending = self.pool.submit(checked_plan, chunk, splice, points)
+                except ValueError as exc:
+                    error = str(exc)
+            # Reply at once with the newest frame. The move lands in the background.
             self.cam.check()
-            finished = now - started >= TRIAL
-            self.report(key, cmd, error, done=finished, time_s=round(now - started, 3))
+            finished = done
+            previous, late = late, None
+            self.report(
+                key,
+                cmd,
+                error,
+                done=finished,
+                time_s=round(now - started, 3),
+                previous_error=previous,
+            )
+            timing["replied"] = time.monotonic()
+            if pending is None:
+                timing.update(applied=False, error=error)
+                self.log_timing(timing)
             observed = p
             idle = now
             if finished:
                 label("Holding • Awaiting GO or PARK")
                 print("Timed trial complete • Holding for GO or PARK", flush=True)
+
+    def log_timing(self, row):
+        with (self.folder / "timing.jsonl").open("a") as log:
+            print(json.dumps(row), file=log)

@@ -7,10 +7,12 @@ import os
 import time
 import uuid
 from contextlib import suppress
+from io import BytesIO
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, ImageContent, TextContent
+from PIL import Image
 
 server = FastMCP("yam", log_level="WARNING")
 
@@ -62,6 +64,19 @@ async def request(view, cmd):
     return data
 
 
+def shrink(jpeg):
+    """Resize to the size the controller requested in image_size, if any."""
+    size = Path("image_size")
+    if not size.exists():
+        return jpeg
+    w, h = map(int, size.read_text().split())
+    im = Image.open(BytesIO(jpeg))
+    im.draft("RGB", (w, h))  # Fast DCT downscale before the exact resize.
+    out = BytesIO()
+    im.convert("RGB").resize((w, h), Image.BILINEAR).save(out, "JPEG", quality=85)
+    return out.getvalue()
+
+
 @server.tool()
 async def step(action: str, n: int) -> CallToolResult:
     """Start with view and n=0. Then send one action with the last observation number n."""
@@ -75,7 +90,7 @@ async def step(action: str, n: int) -> CallToolResult:
         if n != data["n"]:
             raise ValueError("Stale observation number. No command sent.")
         data = await request(view, action.split())
-    frame = Path(data.pop("image")).read_bytes()
+    frame = shrink(Path(data.pop("image")).read_bytes())
     result = CallToolResult(
         content=[
             TextContent(type="text", text=json.dumps(data)),

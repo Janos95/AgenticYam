@@ -65,12 +65,18 @@ def destinations(command, observed):
     return points
 
 
-def plan(cell, previous, splice, points, *, pace=1, minimum=3.6):
-    """Retain the committed prefix and replace only the future, with a C2 join."""
+def plan(cell, previous, splice, points, *, pace=1, minimum=3.6, speeds=None, leg_floor=0.45):
+    """Retain the committed prefix and replace only the future, with a C2 join.
+
+    speeds=(joint rad/s, tip m/s) replaces the default hardware and simulation caps.
+    """
     if pace not in (1, 2):
         raise ValueError("Simulation pace must be 1 or 2")
-    joint_limit = min(MAX_JOINT_SPEED, SIM_JOINT_SPEED / pace)
-    tip_limit = min(MAX_TIP_SPEED, SIM_TIP_SPEED / pace)
+    if speeds is None:
+        joint_limit = min(MAX_JOINT_SPEED, SIM_JOINT_SPEED / pace)
+        tip_limit = min(MAX_TIP_SPEED, SIM_TIP_SPEED / pace)
+    else:
+        joint_limit, tip_limit = speeds
     q, v, a = previous.state(splice)
     p, _ = cell.pose(q)
     knots = [q]
@@ -80,7 +86,7 @@ def plan(cell, previous, splice, points, *, pace=1, minimum=3.6):
         if dist > 0.100001:
             raise ValueError("Waypoint exceeds 100 mm from handoff")
         goal = cell.ik(knots[-1], dest, DOWN)
-        durations.append(max(dist / tip_limit, max(abs(goal - knots[-1])) / joint_limit, 0.45))
+        durations.append(max(dist / tip_limit, max(abs(goal - knots[-1])) / joint_limit, leg_floor))
         knots.append(goal)
         p = dest
     times = np.cumsum([0, *durations])
@@ -102,7 +108,14 @@ def plan(cell, previous, splice, points, *, pace=1, minimum=3.6):
         )
         if ratio <= 0.999:
             chunk = Chunk(splice, seconds, curve)
-            verify_path([chunk], start_q=q, require_rest=False, quiet=True)
+            verify_path(
+                [chunk],
+                start_q=q,
+                require_rest=False,
+                quiet=True,
+                joint_speed=joint_limit,
+                tip_speed=tip_limit,
+            )
             # Compress only the validated reference in this simulated servo.
             # The MuJoCo clock, image timestamps and Sol run in wall seconds.
             if pace == 1:
@@ -131,6 +144,7 @@ class Follower:
         self.chunk = hold(q)
         self.command = q.copy()
         self.bias = np.zeros(6)
+        self.vref = np.zeros(6)
         self.next_tick = 0.0
         self.history = []
         self.max_effort = np.zeros(6)
@@ -146,7 +160,8 @@ class Follower:
         g = d.qfrc_bias[:6]
         v = d.qvel[:6]
         lag = command - d.qpos[:6]
-        effort = HW.kp * lag - HW.kd * v + HW.gravity_comp_factor * g
+        # Planned velocity feedforward, as on the hardware servo.
+        effort = HW.kp * lag + HW.kd * (self.vref - v) + HW.gravity_comp_factor * g
         self.max_effort = np.maximum(self.max_effort, abs(effort))
         self.max_lag = np.maximum(self.max_lag, abs(lag))
         d.qfrc_applied[:6] = effort - (self.offset + self.gmult * g + self.damp * v)
@@ -158,7 +173,7 @@ class Follower:
         m, d = self.cell.m, self.cell.d
         while d.time + m.opt.timestep / 2 <= until:
             if d.time + 1.0e-9 >= self.next_tick:
-                q = self.chunk.state(d.time)[0]
+                q, self.vref, _ = self.chunk.state(d.time)
                 self.bias = np.clip(
                     self.bias + np.clip((q - d.qpos[:6]) * 2.4, -0.034, 0.034) * 0.005,
                     -0.047,

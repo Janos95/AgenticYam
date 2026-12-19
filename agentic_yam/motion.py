@@ -38,7 +38,7 @@ class Motion:
     def clock(self):
         return time.monotonic() - getattr(self.arm, "paused", 0.0)
 
-    def tick(self, target, adapt=True):
+    def tick(self, target, adapt=True, velocity=None):
         self.cursor = target.copy()
         a = self.arm
         now = time.monotonic()
@@ -49,7 +49,7 @@ class Motion:
             self.bias = np.clip(self.bias + np.clip(err * 2.4, -0.034, 0.034) * dt, -0.047, 0.047)
         else:
             self.bias *= np.exp(-dt * 2)
-        a.tick(target + self.bias)
+        a.tick(target + self.bias, velocity=velocity)
         if self.hand is not None:
             if stopped():
                 a.freeze("STOP requested")

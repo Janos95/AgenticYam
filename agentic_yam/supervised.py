@@ -133,7 +133,7 @@ class Arm:
             self.late = True
             return drive_state(self.bus, i, True, max(0, self.t + 0.05 - time.monotonic()))
 
-    def tick(self, target, scale=1.0, *, guiding=False):
+    def tick(self, target, scale=1.0, *, guiding=False, velocity=None):
         if guiding and not self.latched:
             raise RuntimeError("Guide outside hold")
         if not self.latched and self.camera is not None and scale == 1.0:
@@ -142,7 +142,8 @@ class Arm:
             except CameraLost:
                 self.freeze("Camera lost")
                 return
-        # Pinned SDK YAM gains and gravity multipliers, zero velocity reference.
+        # Pinned SDK YAM gains and gravity multipliers. The velocity reference is the
+        # planned joint velocity when given (feedforward against damping), else zero.
         self.cell.pose(self.q)
         tau = self.cell.gravity() * scale
         if not np.all(np.isfinite(tau)) or np.any(abs(tau) > GMAX):
@@ -163,12 +164,17 @@ class Arm:
         elapsed = t - self.t
         self.t = t
         self.late = False
+        ref = np.zeros(6) if velocity is None or self.latched or guiding else np.array(velocity)
+        if not np.isfinite(ref).all() or np.max(abs(ref)) > 1.1:
+            raise RuntimeError("Invalid velocity reference")
         out = []
         for j, i in enumerate(JOINTS):
-            if requested[j] != target[j] and not self.latched:
-                self.clamped_deg[f"J{i}"] = round(float(np.degrees(target[j])), 2)
+            if requested[j] != target[j]:
+                ref[j] = 0.0
+                if not self.latched:
+                    self.clamped_deg[f"J{i}"] = round(float(np.degrees(target[j])), 2)
             data = bytes(
-                pack_mit(target[j], 0, 0 if guiding else HW.kp[j], HW.kd[j], tau[j], SCALES[i])
+                pack_mit(target[j], ref[j], 0 if guiding else HW.kp[j], HW.kd[j], tau[j], SCALES[i])
             )
             out.append(self.drive(i, data))
         self.last_target = target.copy()

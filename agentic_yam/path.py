@@ -65,7 +65,16 @@ def _check_contacts(c):
             raise ValueError(f"Predicted self-intersection: {names[0]} / {names[1]}")
 
 
-def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=False):
+def verify_path(
+    steps,
+    *,
+    mode="agent",
+    start_q=None,
+    require_rest=True,
+    quiet=False,
+    joint_speed=MAX_JOINT_SPEED,
+    tip_speed=MAX_TIP_SPEED,
+):
     if mode not in ("agent", "survey", "stereo"):
         raise ValueError("Unknown mode")
     c = Cell()
@@ -82,9 +91,7 @@ def verify_path(steps, *, mode="agent", start_q=None, require_rest=True, quiet=F
             raise ValueError(f"Fast joint step {step.name}")
         if step.curve is not None and not np.allclose(step.at(start, 0), start, atol=1e-8, rtol=0):
             raise ValueError("Discontinuous path")
-        joint_max, tip_max = (
-            (MAX_JOINT_SPEED, MAX_TIP_SPEED) if step.curve is not None else (0.28, 0.105)
-        )
+        joint_max, tip_max = (joint_speed, tip_speed) if step.curve is not None else (0.28, 0.105)
         n = int(np.ceil(step.seconds * 100))
         last = c.pose(start)[0]
         pivot = last if step.name in ("roll", "orient") else None
