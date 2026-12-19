@@ -21,7 +21,7 @@ def launch(
     workspace = workspace or folder / "agent"
     server = (
         f"mcp_servers.yam={{command='{sys.executable}',args=['-I','{ROOT}/tools/act.py'],"
-        f"cwd='{workspace}',required=true,tool_timeout_sec=80,tools.step.approval_mode='approve'}}"
+        f"cwd='{workspace}',required=true,tool_timeout_sec=80,tools.step.approval_mode='approve',env={{YAM_OPERATOR='{name}'}}}}"
     )
     with (folder / f"{name}.txt").open("w") as out, (folder / f"{name}.log").open("w") as log:
         return subprocess.Popen(

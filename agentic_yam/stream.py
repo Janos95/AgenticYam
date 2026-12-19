@@ -20,7 +20,7 @@ from .tracking import hold, plan
 
 HANDOFF = 0.10  # Planning takes about 30 ms, so commands can land at up to 10 Hz.
 TRIAL = 30.0  # Seconds from the first command.
-MAX_AGE = 3.0  # Oldest frame a command may answer, in s.
+MAX_AGE = 4.0  # Oldest frame a command may answer, in s.
 # Streaming speed caps, joint rad/s and tip m/s. The servo adds velocity feedforward
 # and its 1.25 rad/s measured-speed guard stays in force.
 SPEEDS = (0.8, 0.15)
@@ -33,6 +33,13 @@ OPERATORS = int(os.getenv("YAM_OPERATORS", "16"))
 MODEL = os.getenv("YAM_MODEL", "gpt-6.3-astra")
 TIER = os.getenv("YAM_TIER", "default")  # default, fast or ultrafast (Sol only).
 STAGGER = 0.1
+# Commands only update a target estimate. Every REPLAN s the arm replans toward the
+# mean of the targets from frames in the last WINDOW s, over a path of at least SMOOTH s.
+# LEAD extrapolates that mean along the targets' trend, as a fraction of their age.
+REPLAN = 0.10
+SMOOTH = float(os.getenv("YAM_SMOOTH", "1.0"))
+WINDOW = float(os.getenv("YAM_WINDOW", "0.6"))
+LEAD = float(os.getenv("YAM_LEAD", "0"))
 
 
 def console_words():
@@ -53,25 +60,34 @@ def end(procs):
             proc.terminate()
 
 
-def smoothing(arrivals):
-    """Stretch each path to about the gap between commands, so motion blends instead of darting."""
-    gaps = np.diff(arrivals)
-    return float(np.clip(np.median(gaps), 0.25, 1.5)) if len(gaps) >= 2 else 0.25
+def estimate(targets, now):
+    frames = np.array([t for t, _ in targets])
+    points = np.array([p for _, p in targets])
+    recent = frames >= frames.max() - WINDOW
+    t, pts = frames[recent], points[recent]
+    aim = pts.mean(axis=0)
+    if LEAD > 0 and len(t) >= 4 and np.ptp(t) > 0.2:
+        slope = np.polyfit(t - t.mean(), pts, 1)[0]
+        shift = slope * LEAD * (now - t.mean())
+        aim = aim + shift * min(1.0, 0.1 / max(1e-9, np.linalg.norm(shift)))
+    aim[0] = START[0]
+    aim[2] = max(aim[2], FLOOR)
+    return aim
 
 
 def waypoints(cmd, observed):
-    if not cmd or cmd[0] not in ("move", "delta", "path"):
-        raise ValueError("Expected move, delta, path, view or stop")
-    if len(cmd) != (5 if cmd[0] == "path" else 3):
-        raise ValueError("Expected Y Z per waypoint")
-    yz = np.array(cmd[1:], float).reshape(-1, 2) / 1000
+    if not cmd or cmd[0] not in ("move", "delta"):
+        raise ValueError("Expected move, delta, view or stop")
+    if len(cmd) != 3:
+        raise ValueError("Expected Y Z")
+    yz = np.array(cmd[1:], float) / 1000
     if cmd[0] == "delta":
         yz += observed[1:]
     if not np.isfinite(yz).all():
         raise ValueError("Invalid waypoint")
-    if np.min(yz[:, 1]) < FLOOR:
+    if yz[1] < FLOOR:
         raise ValueError(f"Below Z {FLOOR * 1000:.0f} mm")
-    return [np.r_[START[0], p] for p in yz]
+    return np.r_[START[0], yz]
 
 
 def checked_plan(previous, splice, points, minimum=0.25):
@@ -118,11 +134,12 @@ class Stream(Live):
         finished = requested_park = False
         attempt = 0
         last = idle = self.clock()
-        pending = late = timing = None
+        pending = late = None
         splice = elapsed = 0.0
         views = {}  # Reply id -> (monotonic time, measured tip) for recent frames.
-        newest = 0.0  # Time of the frame behind the last accepted command.
-        arrivals = []  # Recent command arrival times.
+        targets = []  # (frame time, target) from every operator.
+        planned = 0.0
+        aim_mm = None
         print("UNPARKED • Holding for GO or PARK", self.workspace, flush=True)
         label("Holding • Awaiting GO")
         (self.workspace / "image_size").write_text("640 360")
@@ -178,6 +195,7 @@ class Stream(Live):
                 chunk = hold(self.nominal)
                 allowed = self.arm.resumed_at
                 pending = late = None
+                targets = []
                 started = first = None
                 finished = requested_park
                 views.clear()
@@ -212,8 +230,8 @@ class Stream(Live):
                     self.cam.check()
                     self.report("initial", ["view"], done=False, time_s=0)
                     views = {"initial": (time.monotonic(), p)}
-                    newest = 0.0
-                    arrivals = []
+                    targets = []
+                    planned = 0.0
                     started = idle = now
                     first = None
                     finished = False
@@ -230,6 +248,10 @@ class Stream(Live):
                 continue
             if started is None or finished:
                 continue
+            if first is None and time.monotonic() - views["initial"][0] > 0.5:
+                # Operators take seconds to start, so keep their first frame fresh.
+                self.report("initial", ["view"], done=False, time_s=0)
+                views["initial"] = (time.monotonic(), p)
             if pending is not None and elapsed >= splice:
                 # Splice the planned path in, or record why it was dropped.
                 if not pending.done() or elapsed - splice > 0.010:
@@ -240,10 +262,16 @@ class Stream(Live):
                         chunk = pending.result()
                     except ValueError as exc:
                         late = str(exc)
-                timing.update(applied=late is None, error=late, spliced=time.monotonic())
-                self.log_timing(timing)
+                self.log_row("plans", dict(t=time.monotonic(), aim_mm=aim_mm, error=late))
                 pending = None
-            if pending is not None or not channel.exists():
+            if pending is None and targets and now - planned >= REPLAN:
+                # Steer at a fixed rate toward the estimate from every operator's recent targets.
+                aim = estimate(targets, time.monotonic())
+                aim_mm = (aim * 1000).round(1).tolist()
+                splice = elapsed + HANDOFF
+                pending = self.pool.submit(checked_plan, chunk, splice, [aim], SMOOTH)
+                planned = now
+            if not channel.exists():
                 continue
             if channel.stat().st_size > 1024:
                 self.arm.freeze("Invalid command packet")
@@ -258,38 +286,25 @@ class Stream(Live):
             received = time.monotonic()
             first = now if first is None else first
             done = now - first >= TRIAL
-            arrivals = [*arrivals[-8:], received]
             view = views.get(msg["view"])
-            timing = dict(
-                id=key,
-                cmd=" ".join(map(str, cmd)),
-                sent=msg["sent"],
-                received=received,
-                frame_age=None if view is None else received - view[0],
-            )
-            error = None
+            error = target = None
             if (
                 view is None
                 or received - view[0] > MAX_AGE
                 or msg["sent"] < allowed
                 or not 0 <= received - msg["sent"] < 1
             ):
-                error = "Stale command"
-            elif view[0] < newest:
-                error = "A newer frame already set the path"
+                error = "Frame too old, command ignored. Keep tracking."
             elif not isinstance(cmd, list) or not all(isinstance(w, str) for w in cmd):
                 error = "Invalid command"
             elif not done and cmd != ["view"]:
                 try:
-                    points = waypoints(cmd, view[1])
-                    splice = elapsed + HANDOFF
-                    pending = self.pool.submit(
-                        checked_plan, chunk, splice, points, smoothing(arrivals)
-                    )
-                    newest = view[0]
+                    # A target counts from the moment its frame was taken.
+                    target = waypoints(cmd, view[1])
+                    targets = [*targets[-30:], (view[0], target)]
                 except ValueError as exc:
                     error = str(exc)
-            # Reply at once with the newest frame. The move lands in the background.
+            # Reply at once with the newest frame. The target feeds the next plan.
             self.cam.check()
             finished = done
             previous, late = late, None
@@ -304,10 +319,21 @@ class Stream(Live):
             sent_at = time.monotonic()
             views = {k: v for k, v in views.items() if sent_at - v[0] <= MAX_AGE}
             views[key] = (sent_at, p)
-            timing["replied"] = sent_at
-            if pending is None:
-                timing.update(applied=False, error=error)
-                self.log_timing(timing)
+            self.log_row(
+                "timing",
+                dict(
+                    id=key,
+                    op=msg.get("op"),
+                    cmd=" ".join(map(str, cmd)),
+                    sent=msg["sent"],
+                    received=received,
+                    replied=sent_at,
+                    frame_age=None if view is None else received - view[0],
+                    accepted=error is None and cmd != ["view"] and not done,
+                    error=error,
+                    target_mm=None if target is None else (target * 1000).round(1).tolist(),
+                ),
+            )
             idle = now
             if finished:
                 self.live = None
@@ -315,6 +341,6 @@ class Stream(Live):
                 label("Holding • Awaiting GO or PARK")
                 print("Timed trial complete • Holding for GO or PARK", flush=True)
 
-    def log_timing(self, row):
-        with (self.folder / "timing.jsonl").open("a") as log:
+    def log_row(self, name, row):
+        with (self.folder / f"{name}.jsonl").open("a") as log:
             print(json.dumps(row), file=log)

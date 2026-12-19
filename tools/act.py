@@ -43,7 +43,7 @@ def publish(key, cmd, state):
 
 async def request(view, cmd):
     key = uuid.uuid4().hex
-    req = dict(view=view, id=key, cmd=cmd, sent=time.monotonic())
+    req = dict(view=view, id=key, cmd=cmd, sent=time.monotonic(), op=os.environ.get("YAM_OPERATOR"))
     packet = json.dumps(req).encode()
     if len(packet) > 1024:
         raise ValueError("Command too long")
