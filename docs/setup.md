@@ -159,7 +159,7 @@ With the panel running, use
 `uv run python -m agentic_yam.supervised agent --stream "Follow the red ball."`.
 Keep everyone and the target outside full reach, and supervise at the physical power switch. Confirming `AGENT` moves the arm to the observation pose and opens the jaws. Wait for the holding message. Enter `GO` to start Sol 6.2 Ultrafast, or `PARK` to return without launching it.
 
-Without a terminal, add `--confirmed` once the person at the switch has confirmed, and write `GO` or `PARK` to `.local/panel/console`, for example `echo GO > .local/panel/console`. Each attempt logs to `sol-N.txt` and `sol-N.log` in the capture folder.
+Without a terminal, add `--confirmed` once the person at the switch has confirmed, and write `GO` or `PARK` to `.local/panel/console`, for example `echo GO > .local/panel/console`. Each GO rereads `plans/stream.txt`. Each attempt logs its prompt, answer and log to `operator-N.txt`, `sol-N.txt` and `sol-N.log` in the capture folder.
 
 Sol can replace the remaining motion in a 90 × 90 mm vertical square at fixed depth. The model gets 30 seconds from GO to issue commands. The final accepted motion can finish after that. Then the arm holds for another `GO` or `PARK`. Enter `PARK` to finish the current motion and return to the support. PARK is not an emergency stop. Wait for confirmation that all drives are disabled.
 

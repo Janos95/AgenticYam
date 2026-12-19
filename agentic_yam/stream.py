@@ -70,15 +70,13 @@ def checked_plan(previous, splice, points):
 
 class Stream(Live):
     def run(self, steps, task):
-        prompt = (ROOT / "plans/stream.txt").read_text().rstrip() + "\n\n" + task + "\n"
-        (self.folder / "operator.txt").write_text(prompt)
         self.drive(steps)
         self.start_hand()
         self.reversible = True
         self.sol = None
         CONSOLE.unlink(missing_ok=True)
         try:
-            self.session(prompt)
+            self.session(task)
         except ParkRequested:
             self.nominal = self.cursor.copy()
         finally:
@@ -87,7 +85,7 @@ class Stream(Live):
         self.reversible = False
         self.park(self.paths([START], rest=True))
 
-    def session(self, prompt):
+    def session(self, task):
         channel = self.workspace / "next"
         allowed = self.arm.resumed_at
         chunk = hold(self.nominal)
@@ -103,6 +101,9 @@ class Stream(Live):
         label("Holding • Awaiting GO")
 
         def start_operator(n, resumed_at):
+            # Reread the prompt on every GO so edits apply to the next attempt.
+            prompt = (ROOT / "plans/stream.txt").read_text().rstrip() + "\n\n" + task + "\n"
+            (self.folder / f"operator-{n}.txt").write_text(prompt)
             if not stopped() and self.arm.resumed_at == resumed_at:
                 self.sol = launch(
                     self.folder, "low", prompt, workspace=self.workspace, name=f"sol-{n}"
