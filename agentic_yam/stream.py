@@ -28,7 +28,7 @@ FLOOR = 0.150  # Lowest fingertip height in m, above the bench.
 SEGMENT = 0.020  # Subdivide long moves so the path stays in the depth plane.
 CONSOLE = PANEL / "console"  # GO or PARK, written by anyone who can start the run.
 # Parallel operators, started STAGGER s apart. Sol uses the ultrafast tier.
-OPERATORS = int(os.getenv("YAM_OPERATORS", "4"))
+OPERATORS = int(os.getenv("YAM_OPERATORS", "11"))  # About 10 Hz with Sol ultrafast.
 MODEL = os.getenv("YAM_MODEL", "gpt-6.2-sol")
 TIER = "ultrafast" if "sol" in MODEL else "priority"
 STAGGER = 0.3
@@ -96,12 +96,14 @@ class Stream(Live):
         self.start_hand()
         self.reversible = True
         self.operators = []
+        self.live = None  # Attempt whose operators should be kept running.
         CONSOLE.unlink(missing_ok=True)
         try:
             self.session(task)
         except ParkRequested:
             self.nominal = self.cursor.copy()
         finally:
+            self.live = None
             end(self.operators)
             (self.workspace / "ready").unlink(missing_ok=True)
         self.reversible = False
@@ -128,21 +130,35 @@ class Stream(Live):
             # Reread the prompt on every GO so edits apply to the next attempt.
             prompt = (ROOT / "plans/stream.txt").read_text().rstrip() + "\n\n" + task + "\n"
             (self.folder / f"operator-{n}.txt").write_text(prompt)
-            for k in range(OPERATORS):
-                if stopped() or self.arm.resumed_at != resumed_at:
-                    return
-                self.operators.append(
-                    launch(
-                        self.folder,
-                        "low",
-                        prompt,
-                        workspace=self.workspace,
-                        name=f"sol-{n}-{k + 1}",
-                        model=MODEL,
-                        tier=TIER,
-                    )
+
+            def active():
+                return self.live == n and self.arm.resumed_at == resumed_at and not stopped()
+
+            def start(k):
+                return launch(
+                    self.folder,
+                    "low",
+                    prompt,
+                    workspace=self.workspace,
+                    name=f"sol-{n}-{k}",
+                    model=MODEL,
+                    tier=TIER,
                 )
+
+            for k in range(OPERATORS):
+                if not active():
+                    return
+                self.operators.append(start(k + 1))
                 time.sleep(STAGGER)
+            # Replace operators that quit early, for example after declining to move.
+            k = OPERATORS
+            while active() and k < 3 * OPERATORS:
+                time.sleep(0.5)
+                for i, proc in enumerate(self.operators):
+                    if proc.poll() is not None and active():
+                        k += 1
+                        self.operators[i] = start(k)
+                        print(f"Operator {i + 1} exited, relaunched as sol-{n}-{k}", flush=True)
 
         while True:
             now = self.clock()
@@ -155,6 +171,7 @@ class Stream(Live):
             self.tick(self.nominal, velocity=velocity * (step / dt if dt > 0 else 0.0))
             if self.arm.resumed_at != allowed:
                 # A stop invalidates the attempt, its requests and the remaining path.
+                self.live = None
                 end(self.operators)
                 self.nominal = self.cursor.copy()
                 chunk = hold(self.nominal)
@@ -178,6 +195,7 @@ class Stream(Live):
                 if word == "PARK":
                     requested_park = finished = True
                     pending = None
+                    self.live = None
                     end(self.operators)
                 elif (
                     word == "GO"
@@ -186,6 +204,7 @@ class Stream(Live):
                     and not stopped()
                 ):
                     # A new attempt replaces any operators left from the last timed trial.
+                    self.live = None
                     end(self.operators)
                     self.operators = []
                     channel.unlink(missing_ok=True)
@@ -198,6 +217,7 @@ class Stream(Live):
                     first = None
                     finished = False
                     attempt += 1
+                    self.live = attempt
                     threading.Thread(
                         target=start_operators, args=(attempt, allowed), daemon=True
                     ).start()
@@ -289,6 +309,7 @@ class Stream(Live):
                 self.log_timing(timing)
             idle = now
             if finished:
+                self.live = None
                 end(self.operators)
                 label("Holding • Awaiting GO or PARK")
                 print("Timed trial complete • Holding for GO or PARK", flush=True)
