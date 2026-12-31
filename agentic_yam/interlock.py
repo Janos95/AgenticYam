@@ -2,6 +2,7 @@
 
 import os
 import time
+from contextlib import contextmanager
 
 from .camera import TOOLS
 
@@ -22,6 +23,17 @@ def label(message, folder=PANEL):
     path = folder / "status.new"
     path.write_text(message)
     os.replace(path, folder / "status")
+
+
+@contextmanager
+def session(folder=PANEL):
+    """Tell the panel that a controller owns the arm. Without one, Resume only clears the stop."""
+    path = folder / "session"
+    path.write_text(str(os.getpid()))
+    try:
+        yield
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def latch(folder=PANEL):

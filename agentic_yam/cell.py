@@ -1,7 +1,4 @@
-"""Read-only observation and FK/IK in the YAM base frame. No motor commands."""
-
-import json
-from pathlib import Path
+"""FK/IK in the YAM base frame. No motor commands."""
 
 import mujoco as mj
 import numpy as np
@@ -10,13 +7,12 @@ from i2rt.robots.utils import _load_arm_config
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
-from .camera import still
-from .diagnostics import ARM, HAND, check_idle
-from .transport import MacBus
+from .diagnostics import ARM, HAND
 
 HW = _load_arm_config(ARM)
-GMAX = np.array([1.0, 10.0, 9.0, 3.0, 2.0, 1.0])
-TMAX = np.array([4.0, 13.0, 12.0, 4.0, 3.5, 2.5])
+# How far a target may lead the arm, in rad. It caps the push at about 12 Nm on the big joints
+# and 5 Nm at the wrist, so a blocked arm leans on the obstacle and keeps going.
+LEASH = np.array([0.15, 0.17, 0.15, 0.5, 0.5, 0.4])
 
 
 class Cell:
@@ -57,19 +53,3 @@ class Cell:
                     limit = lo if angle < lo else hi
                     message += f", J{i} estimated {np.degrees(angle):.2f}° vs limit {np.degrees(limit):.2f}°"
         raise ValueError(message)
-
-
-def observe():
-    with MacBus() as bus:
-        s = check_idle(bus, quiet=True)
-    q = np.array([s[i].position for i in range(1, 7)])
-    p, R = Cell().pose(q)
-    root = Path("captures")
-    still(root / "observer.jpg")
-    data = dict(q=q.tolist(), gripper_motor=s[7].position, tip_m=p.tolist(), tip_R=R.tolist())
-    (root / "observer.json").write_text(json.dumps(data, indent=2))
-    print(data)
-
-
-if __name__ == "__main__":
-    observe()

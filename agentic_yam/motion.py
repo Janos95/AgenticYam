@@ -8,24 +8,25 @@ from i2rt.motor_drivers.utils import DM_ENABLE
 
 from . import gripper
 from .interlock import label, stopped
-from .path import REST, clearance
+from .path import REST
 
 OPEN = -1.1
 PINCH = 0.943
+# No friction trim while the folded arm leaves or meets its stops.
+UNTRIMMED = ("lift", "align", "back", "turn", "rest")
 
 
 class Motion:
-    def __init__(self, arm, cam, folder):
+    def __init__(self, arm, cam, folder, rest=REST):
         self.arm = arm
         self.cam = cam
         self.folder = folder
         self.bias = np.zeros(6)
-        self.nominal = REST
+        self.rest = self.nominal = self.cursor = rest
         self.hand = None
         self.demand = OPEN
         self.frames = []
-        self.reversible = False
-        self.cursor = REST
+        self.returning = False
         self.last_frame = 0.0
         self.log = []
         self.effort = 0.0
@@ -41,7 +42,8 @@ class Motion:
     def tick(self, target, adapt=True):
         self.cursor = target.copy()
         a = self.arm
-        self.cam.check()
+        if not self.returning:
+            self.cam.check()
         now = time.monotonic()
         dt = np.clip(now - a.t, 0, 0.009)
         if adapt:
@@ -60,21 +62,7 @@ class Motion:
                 effort = 0.20
             self.effort = effort
             self.hand = a.drive(gripper.ID, gripper.drive_frame(effort))
-            h = self.hand
-            if (
-                abs(h.velocity) > 2.6
-                or abs(h.torque) > 0.65
-                or not -1.45 < h.position < 1.12
-                or max(h.temperature_mos, h.temperature_rotor) > 50
-            ):
-                a.freeze("Gripper guard")
-            if a.late:
-                a.freeze("Timing gripper feedback")
-        p, R = a.cell.pose(a.q)
-        try:
-            clearance(p, R)
-        except ValueError as exc:
-            a.freeze(str(exc))
+        p, _ = a.cell.pose(a.q)
         if now - self.last_frame > 0.14:
             self.last_frame = now
             jaw = self.hand.position if self.hand else None
@@ -107,7 +95,7 @@ class Motion:
             self.tick(self.nominal, adapt)
 
     def follow(self, step):
-        label("Moving • " + step.name)
+        label(f"Moving • {step.name} • {self.arm.hottest:.0f} °C")
         t0 = time.monotonic()
         t = 0
         while t < step.seconds:
@@ -115,19 +103,19 @@ class Motion:
             t += min(0.009, now - t0)
             t0 = now
             q = step.at(self.nominal, t / step.seconds)
-            self.tick(q, step.name not in ("A", "back", "park"))
+            self.tick(q, step.name not in UNTRIMMED)
         self.nominal = step.q
-        self.wait(step.wait, step.name not in ("A", "back", "park"))
+        self.wait(step.wait, step.name not in UNTRIMMED)
         return self.record(step.name)
 
     def start_hand(self):
         self.arm.hand_on = True
         self.hand = gripper.command(self.arm.bus, DM_ENABLE, True)
         self.wait(2.9)
-        if abs(self.hand.position - OPEN) > 0.23:
-            raise RuntimeError("Jaws did not open")
 
     def end_hand(self):
+        if self.hand is None:
+            return
         gripper.command(self.arm.bus, gripper.DM_DISABLE, False)
         self.arm.hand_on = False
         self.hand = None

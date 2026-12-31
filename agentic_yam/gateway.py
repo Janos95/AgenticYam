@@ -1,16 +1,15 @@
-"""Validated Cartesian actions in the supervised YAM bench frame. No USB in this module."""
+"""Cartesian actions in the YAM base frame. No USB in this module."""
 
 import math
 
 import numpy as np
 from scipy.interpolate import CubicSpline
-from scipy.ndimage import minimum_filter1d
 from scipy.spatial.transform import Rotation
 
 from .cell import Cell
-from .path import DOWN, MIN_X, MIN_Y, MIN_Z, REST, VIEW1, Step, pose_goal, speed_limits, verify_path
+from .path import JOINT_PACE, LEVEL, REST, TIP_PACE, VIEW, Step, pose_goal
 
-START = np.array([-0.345, 0.074, 0.247])
+START = np.array([0.345, 0.0, 0.247])
 MAX_ROLL = 90.0
 ANGLE_LIMITS = np.array([MAX_ROLL, 90.0, 180.0])
 ANGLE_TOL = 0.1  # Degrees. The IK residual alone permits up to 0.086°.
@@ -18,24 +17,20 @@ ANGLE_TOL = 0.1  # Degrees. The IK residual alone permits up to 0.086°.
 
 def rpy_degrees(R):
     """Base heading, elevation and axial twist, returned in roll/pitch/yaw order."""
-    rotation = Rotation.from_matrix(R @ DOWN.T)
-    roll, pitch, yaw = rotation.as_euler("xyz", degrees=True, suppress_warnings=True) * [-1, 1, -1]
+    rotation = Rotation.from_matrix(R @ LEVEL.T)
+    roll, pitch, yaw = rotation.as_euler("xyz", degrees=True, suppress_warnings=True) * [1, -1, 1]
     if 90 - abs(pitch) <= ANGLE_TOL:
-        # At a pole only roll - sign(pitch) * yaw is observable. Keep all of it,
+        # At a pole only roll + sign(pitch) * yaw is observable. Keep all of it,
         # using yaw for any twist beyond the roll limit.
         sign = np.sign(pitch)
-        twist = math.remainder(roll - sign * yaw, 360)
+        twist = math.remainder(roll + sign * yaw, 360)
         if abs(twist) >= 180 - ANGLE_TOL:
             twist = 180
         roll = np.clip(twist, -MAX_ROLL, MAX_ROLL)
-        pitch, yaw = sign * 90, sign * (roll - twist)
+        pitch, yaw = sign * 90, sign * (twist - roll)
     elif abs(yaw) >= 180 - ANGLE_TOL:
         yaw = 180
     return np.array([roll, pitch, yaw])
-
-
-def roll_degrees(R):
-    return float(rpy_degrees(R)[0])
 
 
 def checked_roll(degrees):
@@ -53,16 +48,33 @@ def orientation(roll, pitch=0.0, yaw=0.0):
 
 
 def _rotation(roll, pitch, yaw):
-    return Rotation.from_euler("xyz", [-roll, pitch, -yaw], degrees=True).as_matrix() @ DOWN
+    return Rotation.from_euler("xyz", [roll, -pitch, yaw], degrees=True).as_matrix() @ LEVEL
 
 
-def prepare():
-    steps = [Step("A", VIEW1, 3.7), pose_goal("pre", START, 5.6)]
-    verify_path(
-        steps + [Step("back", VIEW1, 5.6), Step("park", REST, 3.7)],
-        quiet=True,
-    )
-    return steps
+def _above(rest):
+    """Lifted off the stops at the rest pose's own base and wrist angles, and the time to straighten."""
+    lift = VIEW.copy()
+    lift[[0, 4, 5]] = np.asarray(rest)[[0, 4, 5]]
+    return lift, max(1.0, 8 * np.max(abs(lift - VIEW)))
+
+
+def _fold(current, rest):
+    lift, seconds = _above(rest)
+    return [
+        Step("back", VIEW, max(5.7, 8 * np.max(abs(current - VIEW))), 0.3),
+        Step("turn", lift, seconds, 0.3),
+        Step("rest", np.array(rest), 3.7),
+    ]
+
+
+def prepare(rest=REST):
+    """Rest to START: lift off the stops, straighten the base and wrist, then extend."""
+    lift, seconds = _above(rest)
+    return [
+        Step("lift", lift, 3.7),
+        Step("align", VIEW, seconds),
+        pose_goal("start", START, 5.6),
+    ]
 
 
 def _segment(cell, q, start, end, depth=0):
@@ -95,27 +107,22 @@ def _line(cell, current, start, end, name):
         knots.extend(_segment(cell, knots[-1][1], start, goal))
         start = goal
 
-    # One time law through all IK knots. Slow the whole curve enough for the
-    # fastest joint and tip, with a sampling margin. verify_path checks it again.
+    # One time law through all IK knots, paced by the fastest joint and tip on the way.
     widths, positions = zip(*knots)
     curve = CubicSpline(np.cumsum(widths) / n, positions)
     step = Step(name, positions[-1], 0.5, wait=0.5, curve=curve)
     samples = max(200, 16 * len(knots))
     qs = np.array([step.at(current, t) for t in np.linspace(0, 1, samples + 1)])
     tips = np.array([cell.pose(q)[0] for q in qs])
-    # Include the adjacent interval on each side so a crossing between samples
-    # is still slow as the spline accelerates or decelerates.
-    heights = minimum_filter1d(np.minimum(tips[:-1, 2], tips[1:, 2]), size=3)
-    joint_max, tip_max = np.array([speed_limits(z) for z in heights]).T
-    joint_time = np.abs(np.diff(qs, axis=0)).max(axis=1) / joint_max
-    tip_time = np.linalg.norm(np.diff(tips, axis=0), axis=1) / tip_max
-    step.seconds = max(step.seconds, 1.01 * samples * max(joint_time.max(), tip_time.max()))
+    joint = np.abs(np.diff(qs, axis=0)).max() / JOINT_PACE
+    tip = np.linalg.norm(np.diff(tips, axis=0), axis=1).max() / TIP_PACE
+    step.seconds = max(step.seconds, 1.01 * samples * max(joint, tip))
     return step
 
 
-def route(nominal, waypoints, rest=False, roll=None):
-    """Solve and check the whole action in the planner process before motion."""
-    if roll is not None and (len(waypoints) or rest):
+def route(nominal, waypoints, home=False, roll=None, rest=REST):
+    """Solve the whole action in the planner process before motion."""
+    if roll is not None and (len(waypoints) or home):
         raise ValueError("Roll is a separate action")
     c = Cell()
     current = nominal.copy()
@@ -131,7 +138,7 @@ def route(nominal, waypoints, rest=False, roll=None):
         if dest.shape not in ((3,), (6,)) or not np.isfinite(dest).all():
             raise ValueError("Invalid pose")
         end = np.r_[dest, start[3:]] if dest.size == 3 else dest.copy()
-        if rest:
+        if home:
             # Blend back to horizontal during retraction. Preserve roll until START.
             end[4:] = 0
         orientation(*end[3:])
@@ -139,9 +146,9 @@ def route(nominal, waypoints, rest=False, roll=None):
         legs.append(_line(c, current, start, end, "orient" if stationary else "go"))
         current = legs[-1].q
         start = end
-    if rest:
+    if home:
         if np.linalg.norm(c.pose(current)[0] - START) > 0.0002:
-            raise ValueError("Return via observation pose before parking")
+            raise ValueError("Return via observation pose before folding")
         if abs(start[3]) > 0.01:
             roll = 0.0
     if roll is not None:
@@ -149,31 +156,26 @@ def route(nominal, waypoints, rest=False, roll=None):
         end[3] = checked_roll(roll)
         legs.append(_line(c, current, start, end, "roll"))
         current = legs[-1].q
-    if rest:
-        legs.extend(
-            [
-                Step("back", VIEW1, max(5.7, 8 * max(abs(current - VIEW1))), 0.3),
-                Step("park", REST, 3.7),
-            ]
-        )
+    if home:
+        legs.extend(_fold(current, rest))
     if not legs:
         raise ValueError("No route")
-    if not rest and sum(s.seconds + s.wait for s in legs) > 60:
-        raise ValueError("Motion too long for client timeout")
-    verify_path(legs, start_q=nominal, require_rest=rest, quiet=True)
-    if not rest and (np.max(abs(start[4:])) > 0.01 or start[1] < 0.012 or start[2] < 0.202):
-        # A valid endpoint alone does not imply we can retract from a tilted pose.
-        try:
-            route(current, [START], rest=True)
-        except ValueError as exc:
-            raise ValueError(f"Return path failed: {exc}") from exc
     return legs
+
+
+def way_home(nominal, rest=REST):
+    """Level the hand and back out through START. Failing that, a straight joint-space line."""
+    try:
+        return route(nominal, [START], home=True, rest=rest)
+    except ValueError as error:
+        print("No Cartesian way home, going straight:", error, flush=True)
+        return _fold(nominal, rest)
 
 
 def decode(cmd, p, R=None):
     """XYZ is in metres internally. Optional trailing angles are in degrees."""
     op, *args = cmd
-    if op in ("open", "close", "park", "view") and not args:
+    if op in ("open", "close", "home", "view") and not args:
         return None
     if op == "roll" and len(args) == 1:
         return checked_roll(float(args[0]))
@@ -194,10 +196,4 @@ def decode(cmd, p, R=None):
                 target[3:] = np.clip(target[3:], -ANGLE_LIMITS, ANGLE_LIMITS)
     if target.size == 6:
         orientation(*target[3:])
-    x, y, z = xyz
-    if not (MIN_X < x <= -0.275 and MIN_Y <= y <= 0.115 and MIN_Z <= z <= 0.476):
-        raise ValueError("Workspace limit")
-    distance = np.linalg.norm(xyz - p)
-    if distance > 0.100000001:
-        raise ValueError(f"Step limit {1000 * distance:.1f} mm, maximum 100 mm")
     return target

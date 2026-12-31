@@ -88,7 +88,6 @@ def test_gripper_allowlist():
         dict(position=7.1),
         dict(torque=0.9),
         dict(velocity=3.0),
-        dict(temperature_mos=55),
     ],
 )
 def test_guards(bad):

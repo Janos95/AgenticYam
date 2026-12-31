@@ -51,8 +51,10 @@ async def request(view, cmd):
         tmp.unlink()
     publish(key, cmd, "pending")
     reply = Path(key + ".json")
-    until = time.monotonic() + 70
+    until = time.monotonic() + 600
     while not reply.exists():
+        if Path("paused").exists():  # Stopped at the panel. Wait for Resume or Back to home.
+            until = time.monotonic() + 600
         if time.monotonic() > until or not Path("ready").exists() and not reply.exists():
             publish(key, cmd, "rejected")
             raise RuntimeError("No reply. Stop and check status.")

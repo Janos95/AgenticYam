@@ -6,19 +6,67 @@
 #import <sys/file.h>
 #import <unistd.h>
 
-static BOOL latched = NO;
+static BOOL latched = NO, homeWanted = NO;
+static BOOL has(const char *name) {
+    return access(name, F_OK) == 0;
+}
 static void stop(void) {
     latched = YES;
-    int manual = open("MANUAL", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
-    if (manual >= 0)
-        close(manual);
-    unlink("PARK");
+    homeWanted = NO;
+    unlink("HOME");
     unlink("RESUME");
-    unlink("CAN_PARK");
+    unlink("CAN_HOME");
     unlink("CAN_RESUME");
     int fd = open("STOP", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
     if (fd >= 0)
         close(fd);
+}
+// A live controller process owns the arm. After a crash its file names a dead process.
+static BOOL running(void) {
+    int pid = [NSString stringWithContentsOfFile:@"session" encoding:NSUTF8StringEncoding error:NULL]
+                  .intValue;
+    return pid > 0 && kill(pid, 0) == 0;
+}
+static BOOL canResume(void) {
+    return latched && (has("CAN_RESUME") || !running());
+}
+static void resume(void) {
+    if (!canResume())
+        return;
+    homeWanted = NO;
+    // The controller only continues on RESUME. With none running this just clears the stop.
+    if (running() ? rename("STOP", "RESUME") == 0 : unlink("STOP") == 0)
+        latched = NO;
+}
+// Home is a stop first. The arm returns once the controller has checked the hold.
+static void home(void) {
+    if (!running())
+        return;
+    if (!latched)
+        stop();
+    homeWanted = YES;
+}
+static void poll(void) {
+    if (has("STOP"))
+        latched = YES;
+    else if (latched) {
+        if (has("HOME") || has("RESUME"))
+            latched = NO;
+        else
+            stop();
+    }
+    if (!latched || !running())
+        homeWanted = NO;
+    if (!homeWanted)
+        return;
+    BOOL checked = has("CAN_RESUME"); // Published after CAN_HOME.
+    if (has("CAN_HOME")) {
+        homeWanted = NO;
+        if (rename("STOP", "HOME") == 0)
+            latched = NO;
+    } else if (checked) {
+        homeWanted = NO; // Not available at this point of the session. Stay stopped.
+    }
 }
 @interface StopButton : NSButton
 @end
@@ -34,27 +82,91 @@ static void stop(void) {
 }
 @end
 
-@interface ParkButton : NSButton
-@property double confirmUntil;
-@property BOOL resume;
+@interface ActionButton : NSButton
+@property(copy) void (^press)(void);
 @end
-@implementation ParkButton
+@implementation ActionButton
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
     return YES;
 }
 - (void)mouseDown:(NSEvent *)event {
-    if (!self.enabled || !latched || access(self.resume ? "CAN_RESUME" : "CAN_PARK", F_OK) != 0)
-        return;
-    double now = NSProcessInfo.processInfo.systemUptime;
-    if (self.confirmUntil > now && self.confirmUntil - now < 3.6) {
-        self.confirmUntil = 0;
-        if (rename("STOP", self.resume ? "RESUME" : "PARK") == 0)
-            latched = NO;
-    } else {
-        self.confirmUntil = now + 4;
-    }
+    if (self.enabled)
+        self.press();
 }
 @end
+
+static ActionButton *action(NSView *parent, NSRect rect, void (^press)(void)) {
+    ActionButton *b = [[ActionButton alloc] initWithFrame:rect];
+    b.bordered = NO;
+    b.wantsLayer = YES;
+    b.layer.cornerRadius = 10;
+    b.press = press;
+    [parent addSubview:b];
+    return b;
+}
+static void show(ActionButton *b, NSString *title, BOOL enabled) {
+    b.enabled = enabled;
+    b.layer.backgroundColor = [NSColor colorWithWhite:enabled ? .30 : .14 alpha:1].CGColor;
+    b.attributedTitle = [[NSAttributedString alloc]
+        initWithString:title
+            attributes:@{
+                NSFontAttributeName : [NSFont systemFontOfSize:16 weight:NSFontWeightSemibold],
+                NSForegroundColorAttributeName : [NSColor colorWithWhite:enabled ? 1 : .45 alpha:1]
+            }];
+}
+
+static void put(const char *name) {
+    close(open(name, O_CREAT | O_WRONLY, 0600));
+}
+// Runs in an empty folder, without a window.
+static int selfTest(StopButton *b) {
+    NSEvent *click = NSEvent.new;
+    [b mouseDown:click];
+    home();
+    if (!has("STOP") || homeWanted)
+        return 3; // No session: STOP latches and Home does nothing.
+    resume();
+    if (has("STOP") || has("RESUME") || latched)
+        return 4; // No session: Resume clears the stop.
+    [@(getpid()).stringValue writeToFile:@"session" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [b mouseDown:click];
+    resume();
+    poll();
+    if (!has("STOP"))
+        return 5; // Not rechecked yet.
+    put("CAN_RESUME");
+    resume();
+    if (!has("RESUME") || has("STOP"))
+        return 6;
+    poll();
+    home();
+    poll();
+    if (!has("STOP") || has("HOME") || has("RESUME") || !homeWanted)
+        return 7; // Home stops first, then waits for the recheck.
+    put("CAN_HOME");
+    put("CAN_RESUME");
+    poll();
+    if (!has("HOME") || has("STOP"))
+        return 8;
+    [b mouseDown:click];
+    if (!has("STOP") || has("HOME"))
+        return 9;
+    home();
+    [b mouseDown:click];
+    put("CAN_HOME");
+    poll();
+    if (!has("STOP") || has("HOME"))
+        return 10; // STOP cancels a waiting Home.
+    unlink("CAN_HOME");
+    home();
+    put("CAN_RESUME");
+    poll();
+    if (!has("STOP") || has("HOME") || homeWanted)
+        return 11; // Home unavailable: stay stopped.
+    unlink("STOP");
+    poll();
+    return has("STOP") ? 0 : 12; // A removed flag is not a release.
+}
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -67,7 +179,7 @@ int main(int argc, char **argv) {
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         NSRect r = NSScreen.mainScreen.visibleFrame;
         NSPanel *window = [[NSPanel alloc]
-            initWithContentRect:NSMakeRect(NSMaxX(r) - 432, NSMaxY(r) - 448, 408, 428)
+            initWithContentRect:NSMakeRect(NSMaxX(r) - 432, NSMaxY(r) - 500, 408, 480)
                       styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                         backing:NSBackingStoreBuffered
                           defer:NO];
@@ -91,7 +203,7 @@ int main(int argc, char **argv) {
             [body addSubview:tile];
             [tiles addObject:tile];
         }
-        StopButton *b = [[StopButton alloc] initWithFrame:NSMakeRect(12, 342, 384, 74)];
+        StopButton *b = [[StopButton alloc] initWithFrame:NSMakeRect(12, 394, 384, 74)];
         b.bordered = NO;
         b.wantsLayer = YES;
         b.layer.cornerRadius = 12;
@@ -103,50 +215,14 @@ int main(int argc, char **argv) {
                     NSForegroundColorAttributeName : NSColor.whiteColor
                 }];
         [body addSubview:b];
-        NSView *actions = surface(body, NSMakeRect(22, 122, 364, 46), 10);
-        actions.hidden = YES;
-        ParkButton *park = [[ParkButton alloc] initWithFrame:NSMakeRect(6, 3, 176, 40)];
-        park.bezelStyle = NSBezelStyleRounded;
-        park.title = @"Open & Park";
-        park.enabled = NO;
-        [actions addSubview:park];
-        ParkButton *resume = [[ParkButton alloc] initWithFrame:NSMakeRect(182, 3, 176, 40)];
-        resume.bezelStyle = NSBezelStyleRounded;
-        resume.resume = YES;
-        resume.title = @"Resume";
-        resume.enabled = NO;
-        [actions addSubview:resume];
-        if (argc > 2 && !strcmp(argv[2], "--test")) {
-            [b mouseDown:NSEvent.new];
-            if (access("STOP", F_OK) != 0)
-                return 3;
-            park.enabled = YES;
-            [park mouseDown:NSEvent.new];
-            if (access("STOP", F_OK) != 0)
-                return 4;
-            [@"" writeToFile:@"CAN_PARK" atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            [park mouseDown:NSEvent.new];
-            if (access("STOP", F_OK) != 0)
-                return 5;
-            park.confirmUntil = NSProcessInfo.processInfo.systemUptime + 3;
-            [park mouseDown:NSEvent.new];
-            if (access("PARK", F_OK) != 0 || access("STOP", F_OK) == 0)
-                return 6;
-            [b mouseDown:NSEvent.new];
-            if (access("STOP", F_OK) != 0 || access("PARK", F_OK) == 0)
-                return 7;
-            [@"" writeToFile:@"CAN_RESUME" atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            resume.enabled = YES;
-            [resume mouseDown:NSEvent.new];
-            if (access("STOP", F_OK) != 0)
-                return 8;
-            resume.confirmUntil = NSProcessInfo.processInfo.systemUptime + 3;
-            [resume mouseDown:NSEvent.new];
-            if (access("RESUME", F_OK) != 0 || access("STOP", F_OK) == 0)
-                return 9;
-            [b mouseDown:NSEvent.new];
-            return access("STOP", F_OK) != 0 || access("RESUME", F_OK) == 0;
-        }
+        ActionButton *again = action(body, NSMakeRect(12, 340, 187, 44), ^{
+          resume();
+        });
+        ActionButton *back = action(body, NSMakeRect(209, 340, 187, 44), ^{
+          home();
+        });
+        if (argc > 2 && !strcmp(argv[2], "--test"))
+            return selfTest(b);
         [window makeKeyAndOrderFront:nil];
         startPreview(video);
         watchPhotos(tiles);
@@ -155,31 +231,13 @@ int main(int argc, char **argv) {
             scheduledTimerWithTimeInterval:.04
                                    repeats:YES
                                      block:^(NSTimer *timer) {
-                                       if (access("STOP", F_OK) == 0)
-                                           latched = YES;
-                                       if (latched && access("STOP", F_OK) != 0) {
-                                           if (access("PARK", F_OK) == 0 || access("RESUME", F_OK) == 0)
-                                               latched = NO;
-                                           else
-                                               stop();
-                                       }
-
-                                       BOOL canPark = latched && access("CAN_PARK", F_OK) == 0;
-                                       BOOL canResume = latched && access("CAN_RESUME", F_OK) == 0;
-                                       resume.enabled = canResume;
-                                       if (!canResume)
-                                           resume.confirmUntil = 0;
-                                       resume.title =
-                                           resume.confirmUntil > NSProcessInfo.processInfo.systemUptime
-                                               ? @"Confirm Resume"
-                                               : @"Resume";
-                                       park.enabled = canPark;
-                                       if (!canPark)
-                                           park.confirmUntil = 0;
-                                       BOOL confirm =
-                                           park.confirmUntil > NSProcessInfo.processInfo.systemUptime;
-                                       park.title = confirm ? @"Confirm Open & Park" : @"Open & Park";
-                                       actions.hidden = !(canResume || canPark);
+                                       poll();
+                                       BOOL live = running();
+                                       show(again, live || !latched ? @"Resume" : @"Clear stop",
+                                            canResume());
+                                       show(back, homeWanted ? @"Checking…" : @"Back to home",
+                                            live && !homeWanted &&
+                                                !(has("CAN_RESUME") && !has("CAN_HOME")));
                                        static BOOL wasLatched = NO;
                                        if (latched != wasLatched) {
                                            wasLatched = latched;

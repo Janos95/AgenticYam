@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-from .camera import TOOLS, replay, still
+from .camera import TOOLS, still
 
 
 def sim():
@@ -38,15 +38,30 @@ def main():
     cam.add_argument("path", nargs="?", type=Path, default=Path("captures/wrist.jpg"))
     exp = sub.add_parser("exposure", help="ELP query, 100 us units, firmware auto or wrist track")
     exp.add_argument("value", nargs="?")
-    bench_cli = sub.add_parser("bench", help="sequential read-only status benchmark")
-    bench_cli.add_argument("--camera", action="store_true")
-    bench_cli.add_argument("--seconds", type=int, choices=range(1, 61), metavar="1..60", default=10)
     sub.add_parser("gripper-test", help="MOTION: supervised empty open and close, gripper only")
-    movie = sub.add_parser("replay", help="make a local video from a saved test")
-    movie.add_argument("folder", type=Path)
+    agent = sub.add_parser("agent", help="MOTION: rest, start pose, then a model until home")
+    agent.add_argument("--task", help="Start the model with this goal after the first view")
+    agent.add_argument("--model", help="claude-* runs in Claude Code, others in Codex")
+    teleop = sub.add_parser("teleop", help="MOTION: I2RT leader and follower teleoperation")
+    teleop.add_argument("leader", help="CANable serial number of the leader")
+    teleop.add_argument("--leader-only", action="store_true", help="only float the leader")
+    for cmd in (agent, teleop):
+        cmd.add_argument(
+            "--confirmed",
+            action="store_true",
+            help="The person at the power switch has just confirmed a clear cell. Moves at once",
+        )
     args = cli.parse_args()
     if args.action == "sim":
         sim()
+    elif args.action == "agent":
+        from .supervised import MODEL, run
+
+        run(args.task, args.serial, args.model or MODEL, args.confirmed)
+    elif args.action == "teleop":
+        from .teleop import run
+
+        run(args.leader, None if args.leader_only else args.serial, args.confirmed)
     elif args.action == "exposure":
         from .exposure import track, writer
 
@@ -61,8 +76,6 @@ def main():
                         pass
                 else:
                     subprocess.run([TOOLS / "elp", args.value], check=True)
-    elif args.action == "replay":
-        replay(args.folder)
     elif args.action == "photo":
         still(args.path)
     else:
@@ -82,10 +95,6 @@ def main():
             ):
                 raise SystemExit("No motion requested.")
             test_travel(args.serial)
-        elif args.action == "bench":
-            from .bench import bench
-
-            bench(args.seconds, args.camera, args.serial)
         else:
             from .diagnostics import verify
 

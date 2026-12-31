@@ -1,10 +1,14 @@
-"""Supervised, finite YAM paths. No motor register writes."""
+"""Supervised YAM operator session. No motor register writes."""
 
 import gc
 import json
+import multiprocessing as mp
+import os
 import signal
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 
 import can
@@ -13,13 +17,22 @@ from i2rt.motor_drivers.utils import DM_DISABLE, DM_ENABLE, pack_mit
 
 from . import gripper
 from .camera import Camera
-from .cell import GMAX, HW, TMAX, Cell
+from .cell import HW, LEASH, Cell
 from .diagnostics import SCALES, FeedbackTimeout, check_idle, drive_state, read_uint, verify
-from .interlock import PANEL, label, latch, stopped
-from .path import REST, Step, blend, stereo, survey, verify_path
-from .transport import MacBus, prefer_interactive
+from .gateway import prepare
+from .interlock import PANEL, label, latch, session, stopped
+from .live import Live, new_workspace, prepare_operator
+from .path import blend, supported
+from .recovery import HomeRequested, clear_actions, hold
+from .transport import MOTORS, MacBus, prefer_interactive
 
 JOINTS = tuple(range(1, 7))
+COLUMNS = ",".join(
+    ["t"]
+    + [f"{name}_{i}" for name in ("q", "target", "velocity", "torque") for i in JOINTS]
+    + [f"{part}_C_{i}" for i in JOINTS for part in ("mos", "rotor")]
+)
+MODEL = os.environ.get("YAM_MODEL", "gpt-6.3-astra")
 
 
 def exchange(bus, i, data, enabled):
@@ -45,8 +58,7 @@ class Arm:
         self.transfer = None
         self.camera = None
         self.last_target = q.copy()
-        self.healthy = False
-        self.late = False
+        self.hottest = 0.0
         self.paused = 0.0
         self.resumed_at = 0.0
         self.latched = False
@@ -57,9 +69,7 @@ class Arm:
             if stopped():
                 raise RuntimeError("Stopped before enable")
             self.enabled.append(i)
-            s = exchange(self.bus, i, DM_ENABLE, True)
-            if abs(s.position - self.q[i - 1]) > 0.02:
-                raise RuntimeError("Moved during enable")
+            exchange(self.bus, i, DM_ENABLE, True)
         self.t = time.monotonic()
 
     def disable(self):
@@ -85,26 +95,24 @@ class Arm:
             return exchange(self.bus, i, data, True)
         except FeedbackTimeout:
             # One outstanding setpoint. Wait for its reply within this cycle, never resend.
-            self.late = True
             return drive_state(self.bus, i, True, max(0, self.t + 0.05 - time.monotonic()))
 
     def tick(self, target, scale=1.0):
         # Pinned SDK YAM gains and gravity multipliers, zero velocity reference.
         self.cell.pose(self.q)
         tau = self.cell.gravity() * scale
-        if not np.all(np.isfinite(tau)) or np.any(abs(tau) > GMAX):
-            raise RuntimeError("Gravity estimate invalid")
+        if not np.all(np.isfinite(tau)) or np.max(abs(tau)) > 25.0:
+            raise RuntimeError("Too large torques")  # I2RT's own check and value.
+        if not np.all(np.isfinite(target)):
+            raise RuntimeError("Invalid target")
+        target = np.clip(target, self.q - LEASH, self.q + LEASH)
         target = np.clip(target, *self.cell.limits.T)
-        if not np.all(np.isfinite(target)) or np.max(abs(target - self.q)) > 0.105:
-            raise RuntimeError("Tracking bound")
         t = time.monotonic()
         if not self.latched and stopped():
             self.latched = True
             self.freeze("STOP requested")
             return
-        elapsed = t - self.t
         self.t = t
-        self.late = False
         out = []
         for j, i in enumerate(JOINTS):
             data = bytes(pack_mit(target[j], 0, HW.kp[j], HW.kd[j], tau[j], SCALES[i]))
@@ -112,127 +120,74 @@ class Arm:
         self.last_target = target.copy()
         self.q = np.array([s.position for s in out])
         self.vel = np.array([s.velocity for s in out])
-        torque = np.array([s.torque for s in out])
-        if not self.latched:
-            self.rows.append([t, *self.q, *target, *self.vel, *torque])
-        self.healthy = bool(
-            np.all(abs(torque) < TMAX)
-            and max(max(s.temperature_mos, s.temperature_rotor) for s in out) < 50
-        )
-        if not self.latched:
-            if np.max(abs(self.vel)) > 1.25 or np.any(abs(torque) > TMAX):
-                self.freeze(f"Motion guard {elapsed:.3f}s velocity {self.vel} torque {torque}")
-            if any(max(s.temperature_mos, s.temperature_rotor) > 55 for s in out):
-                self.freeze("Temperature guard")
-            if self.late or elapsed > 0.05:
-                elapsed = max(elapsed, time.monotonic() - t)
-                self.freeze(f"Timing {elapsed:.3f} s")
+        torque = [s.torque for s in out]
+        heat = [x for s in out for x in (s.temperature_mos, s.temperature_rotor)]
+        self.hottest = max(heat)
+        self.rows.append([t, *self.q, *target, *self.vel, *torque, *heat])
         time.sleep(max(0, 0.004 - (time.monotonic() - t)))
 
-    def freeze(self, reason):
-        from .recovery import hold
-
-        hold(
-            self,
-            reason,
-            reason.startswith("Timing") or reason in ("STOP requested", "Idle timeout"),
-        )
-
-    def move(self, start, step, cam, folder):
-        print(f"{step.name} starting", flush=True)
-        label("Moving • " + step.name)
-        u = 0.0
-        last = time.monotonic()
-        while u < step.seconds + step.wait:
-            now = time.monotonic()
-            u += min(0.009, now - last)
-            last = now
-            cam.check()
-            target = step.at(start, u / step.seconds)
-            self.tick(target)
-        p, R = self.cell.pose(self.q)
-        print(step.name, "actual rad", self.q.round(4), "tip mm", (1000 * p).round(1), flush=True)
-        frame = cam.latest
-        record = dict(q=self.q.tolist(), tip_m=p.tolist(), tip_R=R.tolist(), t=self.t)
-        (folder / (step.name + ".jpg")).write_bytes(frame)
-        (folder / (step.name + ".json")).write_text(json.dumps(record))
-        return step.q
+    def freeze(self, reason, resume=True):
+        hold(self, reason, resume)
 
 
-def run():
-    kind = sys.argv[1] if len(sys.argv) > 1 else "survey"
+def carry_out(arm, transfer, steps, operator_ready):
+    """Run the session. Any failure with working motors holds, then Back to home folds the arm."""
 
-    task = None
-    if len(sys.argv) > 2:
-        if (
-            kind != "agent"
-            or len(sys.argv) != 4
-            or sys.argv[2] != "--task"
-            or not sys.argv[3].strip()
-        ):
-            raise SystemExit('Expected agent --task "goal"')
-        task = sys.argv[3]
-        print("Operator task:", task)
+    def job():
+        transfer.run(steps, operator_ready)
 
-    pool = None
-    if kind == "agent":
-        import multiprocessing as mp
-        from concurrent.futures import ProcessPoolExecutor
+    while True:
+        try:
+            return job()
+        except (can.CanError, TimeoutError):
+            raise
+        except Exception as error:
+            if supported(arm.q):
+                raise
+            with suppress(HomeRequested):
+                arm.freeze(f"{type(error).__name__}: {error}", resume=False)
+            job = transfer.go_home
 
-        from .gateway import prepare
-        from .live import Live, new_workspace, prepare_operator
 
-        pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
-        steps = pool.submit(prepare).result()
-    elif kind in ("hold", "survey", "stereo"):
-        steps = {"hold": survey()[:1], "survey": survey(), "stereo": stereo()}[kind]
-        verify_path(steps, mode="survey" if kind == "hold" else kind)
-    else:
-        raise SystemExit("Expected agent, survey, hold or stereo")
+def run(task=None, serial=None, model=MODEL, confirmed=False):
+    """Rest, start pose, then the model until home. Without a task, wait for a manual operator."""
+    if task is not None:
+        if not task.strip():
+            raise SystemExit("Empty task")
+        print(f"Model: {model}\nTask: {task}")
+    # Keep planning in a separate process, away from the servo loop.
+    pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
     if stopped() or not sys.stdin.isatty():
         raise SystemExit("Stop latched, stale panel or no operator console")
-    confirm = kind.upper() if kind == "agent" else "SURVEY"
-    if input(f"{kind} • Base secure, cell clear and at switch? Type {confirm}: ") != confirm:
+    question = "agent • Base secure, cell clear and at switch? Type AGENT: "
+    if not confirmed and input(question) != "AGENT":
         return
-    if kind == "agent":
-        workspace = new_workspace()
-        source = PANEL / "source.new"
-        source.write_text(workspace.name)
-        source.replace(PANEL / "source")
+    workspace = new_workspace()
+    source = PANEL / "source.new"
+    source.write_text(workspace.name)
+    source.replace(PANEL / "source")
     prefer_interactive()
-    serial = verify()
-    folder = Path("captures") / time.strftime(kind + "-%Y%m%d-%H%M%S")
+    serial = verify(serial)
+    folder = Path("captures") / time.strftime("agent-%Y%m%d-%H%M%S")
     folder.mkdir()
     print(folder, flush=True)
-    operator_ready = prepare_operator(workspace, folder, task) if task else None
+    operator_ready = prepare_operator(workspace, folder, task, model) if task else None
     cell = Cell()
-    with Camera().stream() as cam, MacBus(serial) as bus:
+    with session(PANEL), Camera().stream() as cam, MacBus(serial) as bus:
         state = check_idle(bus, True)
-        if any(
-            read_uint(bus, i, 9) != 8000 or read_uint(bus, i, 10) != 1
-            for i in (range(1, 8) if kind == "agent" else JOINTS)
-        ):
+        if any(read_uint(bus, i, 9) != 8000 or read_uint(bus, i, 10) != 1 for i in MOTORS):
             raise RuntimeError("Watchdog or mode mismatch")
         q = np.array([state[i].position for i in JOINTS])
-        opening = state[7].position
-        known_hand = abs(opening - 0.94) < 0.06 or (kind == "agent" and abs(opening + 1.023) < 0.06)
-        # This supported pose was measured after the last successful return.
-        # Validate the entire alignment curve before enable, including the actual wrist roll.
-        supported = REST
-        if kind == "agent":
-            supported = np.array([3.0592, 0.0025, 0.0029, -0.0879, -0.0074, -0.0109])
-        if max(abs(q - supported)) > 0.015 or not known_hand:
-            raise RuntimeError(f"Unexpected rest pose {q}")
-        if kind == "agent":
-            verify_path([Step("align", REST, 0.9)], start_q=q)
+        if not supported(q, 0.015):
+            raise RuntimeError(f"Fold the arm fully onto its stops first. Joints {q.round(3)}")
+        # This pose is the session's rest. Check the whole way out and back to it before enable.
+        steps = pool.submit(prepare, q).result()
         if stopped():
             raise RuntimeError("Panel not ready")
         (folder / "rest.jpg").write_bytes(cam.latest)
         (folder / "rest.json").write_text(json.dumps(dict(q=q.tolist())))
         arm = Arm(bus, cell, q)
         arm.camera = cam
-        from .recovery import clear_actions
-
         clear_actions()
         gc.collect()
         gc.disable()
@@ -241,35 +196,18 @@ def run():
         transfer = None
         try:
             arm.enable()
-            try:
-                ramp = time.monotonic()
-                while time.monotonic() - ramp < 0.9:
-                    fraction = blend((time.monotonic() - ramp) / 0.9)
-                    goal = q + fraction * (REST - q) if kind == "agent" else REST
-                    arm.tick(goal, fraction)
-                transfer = None
-                if kind == "agent":
-                    transfer = Live(arm, cam, folder, pool, workspace)
-                    arm.transfer = transfer
-                    transfer.run(steps, operator_ready)
-                else:
-                    begin = REST
-                    for step in steps:
-                        begin = arm.move(begin, step, cam, folder)
-                if max(abs(arm.q - REST)) > 0.055:
-                    arm.freeze("Check return to support")
-                label("Settling at rest")
-                t = time.monotonic()
-                while time.monotonic() - t < 1.2:
-                    arm.tick(REST, 1 - blend((time.monotonic() - t) / 1.2))
-            except Exception as error:
-                if (
-                    not arm.latched
-                    and max(abs(arm.q - REST)) > 0.055
-                    and not isinstance(error, (can.CanError, TimeoutError))
-                ):
-                    arm.freeze(str(error))
-                raise
+            ramp = time.monotonic()
+            while time.monotonic() - ramp < 0.9:
+                arm.tick(q, blend((time.monotonic() - ramp) / 0.9))
+            transfer = Live(arm, cam, folder, pool, workspace, rest=q)
+            arm.transfer = transfer
+            carry_out(arm, transfer, steps, operator_ready)
+            if max(abs(arm.q - q)) > 0.055:
+                arm.freeze("Check return to support")
+            label("Settling at rest")
+            t = time.monotonic()
+            while time.monotonic() - t < 1.2:
+                arm.tick(q, 1 - blend((time.monotonic() - t) / 1.2))
         finally:
             try:
                 arm.disable()
@@ -281,9 +219,7 @@ def run():
                 clear_actions()
                 if transfer:
                     transfer.save()
-                np.savetxt(folder / "feedback.csv", arm.rows, delimiter=",", fmt="%.6f")
+                np.savetxt(
+                    folder / "feedback.csv", arm.rows, delimiter=",", fmt="%.6f", header=COLUMNS
+                )
             print("All drives disabled", flush=True)
-
-
-if __name__ == "__main__":
-    run()

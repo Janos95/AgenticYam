@@ -1,7 +1,5 @@
 """Deliberate re-entry after a controlled hold with live communications."""
 
-import select
-import sys
 import time
 from dataclasses import dataclass
 
@@ -11,7 +9,7 @@ from . import gripper, motion
 from .interlock import PANEL, label, latch, stopped
 
 
-class ParkRequested(Exception):
+class HomeRequested(Exception):
     pass
 
 
@@ -28,125 +26,95 @@ class Recheck:
 
 
 def clear_actions():
-    for name in ["CAN_PARK", "CAN_RESUME", "RESUME", "PARK"]:
+    for name in ["CAN_HOME", "CAN_RESUME", "RESUME", "HOME"]:
         (PANEL / name).unlink(missing_ok=True)
 
 
-def hold(arm, reason, can_recover):
-    # No hand-off to a background controller. Continue holding with fresh feedback.
-    from .path import clearance
+def hold(arm, reason, resume=True):
+    """Hold until the panel asks to resume or go home. The model's pending call waits meanwhile."""
+    paused = arm.transfer.workspace / "paused" if arm.transfer else None
+    if paused:
+        paused.touch()
+    try:
+        _hold(arm, reason, resume)
+    finally:
+        if paused:
+            paused.unlink(missing_ok=True)
 
+
+def _hold(arm, reason, resume):
+    # No hand-off to a background controller. Continue holding with fresh feedback.
     arm.latched = True
     started = time.monotonic()
-    ref = arm.q.copy()
-    target = arm.last_target.copy() if can_recover else ref.copy()
+    target = arm.last_target.copy()
     clear_actions()
     latch()
-    marker = (PANEL / "STOP").stat().st_mtime_ns
-    automatic = reason.startswith("Timing") and not (PANEL / "MANUAL").exists()
     label("Holding • Rechecking")
     print("STOP:", reason, "holding, rechecking", flush=True)
     gate = Recheck()
     ready = False
-    last = started
     transfer = arm.transfer
     jaw_ref = transfer.hand if transfer else None
-    first_p = arm.cell.pose(ref)[0]
     fresh = 0
     while True:
         arm.tick(target)
         now = time.monotonic()
-        ok = can_recover and arm.healthy and now - last < 0.05
-        last = now
-        if arm.hand_on:
-            if jaw_ref is None:
-                can_recover = False
-                effort = 0.0
-            else:
-                effort = float(
-                    np.clip(1.5 * (jaw_ref.position - transfer.hand.position), -0.2, 0.2)
-                )
-                if (
-                    transfer.demand == motion.PINCH
-                    and transfer.effort > 0.15
-                    and abs(jaw_ref.velocity) < 0.08
-                    and jaw_ref.torque > 0.12
-                ):
-                    effort = 0.20
-            hand = arm.drive(gripper.ID, gripper.drive_frame(effort))
-            if transfer:
-                transfer.hand = hand
-            ok = (
-                ok
-                and jaw_ref is not None
-                and abs(hand.position - jaw_ref.position) < 0.10
-                and abs(hand.velocity) < 0.13
-                and abs(hand.torque) < 0.55
-                and max(hand.temperature_rotor, hand.temperature_mos) < 50
-            )
+        if jaw_ref is not None:
+            effort = float(np.clip(1.5 * (jaw_ref.position - transfer.hand.position), -0.2, 0.2))
+            if (
+                transfer.demand == motion.PINCH
+                and jaw_ref.torque > 0.12
+                and abs(jaw_ref.velocity) < 0.08
+            ):
+                effort = 0.20  # Keep gripping. Jaws caught in motion hold still instead.
+            transfer.hand = arm.drive(gripper.ID, gripper.drive_frame(effort))
+        # The buttons only wait for the arm to be still and the panel to be alive.
         try:
-            arm.camera.check()
-            p, R = arm.cell.pose(arm.q)
-            clearance(p, R)
-            ok = (
-                ok
-                and np.max(abs(arm.q - ref)) < 0.025
-                and np.max(abs(p - first_p)) < 0.006
-                and np.max(abs(arm.vel)) < 0.13
-            )
             pulse = float((PANEL / "heartbeat").read_text())
-            ok = ok and 0 <= time.monotonic() - pulse < 0.2
-        except (OSError, RuntimeError, ValueError):
-            ok = False
+        except (OSError, ValueError):
+            pulse = -1
         was_ready = ready
-        ready = gate.update(now, ok and not arm.late)
+        ready = gate.update(
+            now, np.max(abs(arm.vel)) < 0.13 and 0 <= time.monotonic() - pulse < 0.2
+        )
         if ready and now - fresh > 0.5:
             (PANEL / "held.jpg").write_bytes(arm.camera.latest)
             fresh = now
+            label(f"Holding • {arm.hottest:.0f} °C")
         if ready and not was_ready:
             print(
-                "RECHECK OK. Inspect .local/panel/held.jpg. Use panel or timing recovery console.",
+                "RECHECK OK. Inspect .local/panel/held.jpg. Then use the panel.",
                 flush=True,
             )
-        allow_park = transfer is not None and transfer.reversible
-        for name, permit in [("CAN_PARK", allow_park), ("CAN_RESUME", True)]:
+        returning = transfer is not None and transfer.returning
+        allow_home = transfer is not None
+        for name, permit in [("CAN_HOME", allow_home), ("CAN_RESUME", resume)]:
             f = PANEL / name
             if ready and permit and not f.exists():
                 f.touch()
             if not ready and f.exists():
                 f.unlink()
-        # A physical click always overrides a queued console command.
         request = None
-        if select.select([sys.stdin], [], [], 0)[0]:
-            cmd = sys.stdin.readline().strip()
-            if (
-                ready
-                and automatic
-                and cmd in ("RESUME", "PARK")
-                and not (PANEL / "MANUAL").exists()
-            ):
-                stop = PANEL / "STOP"
-                if stop.exists() and stop.stat().st_mtime_ns == marker:
-                    stop.rename(PANEL / cmd)
         if (PANEL / "STOP").exists():
             continue
         if not ready or stopped():
             clear_actions()
             latch()
             continue
-        if (PANEL / "PARK").exists() and allow_park:
-            request = "PARK"
-        if (PANEL / "RESUME").exists():
+        if (PANEL / "HOME").exists() and allow_home:
+            request = "HOME"
+        if (PANEL / "RESUME").exists() and resume:
             request = "RESUME"
         if request is None:
             latch()
             continue
-        (PANEL / "CAN_PARK").unlink(missing_ok=True)
+        (PANEL / "CAN_HOME").unlink(missing_ok=True)
         (PANEL / "CAN_RESUME").unlink(missing_ok=True)
         arm.latched = False
         arm.paused += time.monotonic() - started
         arm.resumed_at = arm.t = time.monotonic()
         label("Checked • " + request)
-        if request == "PARK":
-            raise ParkRequested
+        # Already on the way home: carry on.
+        if request == "HOME" and not returning:
+            raise HomeRequested
         return

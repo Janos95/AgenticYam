@@ -14,10 +14,11 @@ from pathlib import Path
 import numpy as np
 
 from .camera import TOOLS
-from .gateway import START, decode, route, rpy_degrees
+from .gateway import decode, route, rpy_degrees, way_home
 from .interlock import label, stopped
 from .motion import OPEN, PINCH, Motion
-from .recovery import ParkRequested
+from .path import REST
+from .recovery import HomeRequested
 
 
 def new_workspace(parent=TOOLS):
@@ -25,10 +26,15 @@ def new_workspace(parent=TOOLS):
     return Path(tempfile.mkdtemp(prefix="live-", dir=parent))
 
 
-def prepare_operator(workspace, folder, task):
+def operator_cli(model):
+    """Claude models run in Claude Code, everything else in Codex. See tools/operator.sh."""
+    return "claude" if model.startswith("claude") else "codex"
+
+
+def prepare_operator(workspace, folder, task, model):
     """Prepare one launch outside the servo loop, gated on the first observation."""
-    if not shutil.which("codex"):
-        raise RuntimeError("Codex CLI not found")
+    if not shutil.which(operator_cli(model)):
+        raise RuntimeError(f"{operator_cli(model)} CLI not found")
     repo = TOOLS.parent
     shutil.copyfile(repo / "plans/operator.txt", folder / "operator.txt")
     ready = threading.Event()
@@ -37,23 +43,23 @@ def prepare_operator(workspace, folder, task):
         ready.wait()
         if stopped():
             return
-        with (folder / "astra.txt").open("w") as out, (folder / "astra.log").open("w") as log:
+        with (folder / "model.txt").open("w") as out, (folder / "model.log").open("w") as log:
             result = subprocess.run(
-                [repo / "tools/operator.sh", workspace, task],
+                [repo / "tools/operator.sh", workspace, task, model],
                 stdin=subprocess.DEVNULL,
                 stdout=out,
                 stderr=log,
             )
             if result.returncode:
-                print(f"Operator exited {result.returncode}. Check {folder}/astra.log", flush=True)
+                print(f"{model} exited {result.returncode}. Check {folder}/model.log", flush=True)
 
     threading.Thread(target=launch, daemon=True).start()
     return ready
 
 
 class Live(Motion):
-    def __init__(self, arm, cam, folder, pool, workspace):
-        super().__init__(arm, cam, folder)
+    def __init__(self, arm, cam, folder, pool, workspace, rest=REST):
+        super().__init__(arm, cam, folder, rest)
         self.pool = pool
         self.workspace = workspace
         self.seq = 0
@@ -63,8 +69,8 @@ class Live(Motion):
         with suppress(OSError):
             shutil.copyfile(self.workspace / "mcp.jsonl", self.folder / "mcp.jsonl")
 
-    def paths(self, points, rest=False, roll=None):
-        work = self.pool.submit(route, self.nominal, points, rest, roll)
+    def plan(self, solve, *args):
+        work = self.pool.submit(solve, self.nominal, *args)
         while not work.done():
             self.tick(self.nominal)
         return work.result()
@@ -81,42 +87,38 @@ class Live(Motion):
     def move_request(self, cmd):
         target = decode(cmd, *self.arm.cell.pose(self.arm.q))
         op = cmd[0]
-        if op == "park":
-            if not self.reversible or self.hand is None:
-                raise ValueError("Park unavailable")
-            return self.paths([START], rest=True)
+        if op == "home":
+            return self.plan(way_home, self.rest)
         if op == "roll":
-            self.drive(self.paths([], roll=target))
+            self.drive(self.plan(route, [], False, target))
         elif op == "close":
             if self.demand != OPEN:
                 raise ValueError("Already closed")
-            self.reversible = False
             self.demand = PINCH
             self.wait(3.75)
             if self.hand.position >= 0.916:
                 self.demand = min(self.hand.position, 0.942)
-            self.reversible = True
         elif op == "open":
             self.open_jaws()
+            if not self.hand_is_open():
+                raise ValueError(f"Jaws did not open fully, at {self.hand.position:.2f} rad")
         elif target is not None:
-            self.drive(self.paths([target]))
+            self.drive(self.plan(route, [target]))
         return None
 
     def open_jaws(self):
-        self.reversible = False
         self.demand = OPEN
         self.wait(2.9)
-        if self.hand is None or not abs(self.hand.position - OPEN) <= 0.23:
-            self.arm.freeze("Opening obstruction")
-            raise RuntimeError("Opening obstruction")
-        self.reversible = True
 
-    def park(self, steps):
-        # Only an explicit park reaches here, after the whole return path passed validation.
-        if not self.hand_is_open():
-            label("Opening before park")
+    def go_home(self, steps=None):
+        """Open, back out and fold. Without steps, plan them from wherever the arm was heading."""
+        self.returning = True
+        if steps is None:
+            self.nominal = self.cursor.copy()
+            steps = self.plan(way_home, self.rest)
+        if self.hand is not None and not self.hand_is_open():
+            label("Opening before going home")
             self.open_jaws()
-        self.reversible = False
         label("Returning to rest")
         for s in steps:
             if s.name == "back":
@@ -154,7 +156,7 @@ class Live(Motion):
             tmp.write_bytes(contents)
             os.replace(tmp, self.workspace / dest)
         (self.folder / (name + "-result.json")).write_bytes(result)
-        label("Astra • Observing")
+        label(f"Model • Observing • {self.arm.hottest:.0f} °C")
 
     def handle(self, packet):
         try:
@@ -175,19 +177,24 @@ class Live(Motion):
             return self.report(key, cmd, "Stale command")
         error = None
         try:
-            park_steps = self.move_request(cmd)
+            home_steps = self.move_request(cmd)
         except ValueError as exc:
             print("Rejected:", exc, flush=True)
-            park_steps, error = None, str(exc) or "Invalid request"
+            home_steps, error = None, str(exc) or "Invalid request"
         self.report(key, cmd, error)
-        self.idle_since = self.clock()
-        return park_steps
+        return home_steps
 
     def run(self, steps, operator_ready=None):
-        self.reversible = False
-        self.drive(steps)
-        self.start_hand()
-        self.reversible = True
+        try:
+            self.drive(steps)
+            self.start_hand()
+            home_steps = self.serve(operator_ready)
+        except HomeRequested:
+            home_steps = None
+        self.go_home(home_steps)
+
+    def serve(self, operator_ready):
+        """Carry out the model's requests until it asks for home. Returns the way there."""
         ready = self.workspace / "ready"
         channel = self.workspace / "next"
         channel.unlink(missing_ok=True)
@@ -196,12 +203,7 @@ class Live(Motion):
             if operator_ready is not None:
                 operator_ready.set()
             print("AGENT INTERFACE READY", self.workspace, flush=True)
-            self.idle_since = self.clock()
             while True:
-                if self.clock() - self.idle_since >= 100:
-                    # There is no map that would authorize a blind return on timeout.
-                    self.arm.freeze("Idle timeout")
-                    self.idle_since = self.clock()
                 self.tick(self.nominal)
                 if not channel.exists():
                     continue
@@ -209,15 +211,10 @@ class Live(Motion):
                 try:
                     if channel.stat().st_size > 1024:
                         continue
-                    park_steps = self.handle(channel.read_bytes())
+                    home_steps = self.handle(channel.read_bytes())
                 finally:
                     channel.unlink(missing_ok=True)
-                if park_steps:
-                    break
-        except ParkRequested:
-            self.nominal = self.cursor.copy()
-            self.reversible = False
-            park_steps = self.paths([START], rest=True)
+                if home_steps:
+                    return home_steps
         finally:
             ready.unlink(missing_ok=True)
-        self.park(park_steps)

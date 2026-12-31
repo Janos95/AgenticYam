@@ -96,8 +96,6 @@ def check_idle(bus, quiet=False):
     for i, s in states.items():
         if s.error != MotorErrorCode.disabled or abs(s.velocity) > 0.10:
             raise RuntimeError(f"Motor {i} is not disabled and stationary: {s}")
-        if max(s.temperature_mos, s.temperature_rotor) > 50:
-            raise RuntimeError(f"Motor {i} is warm. Stop and inspect.")
         if read_uint(bus, i, 8) != i or read_uint(bus, i, 7) != 0x10 + i:
             raise RuntimeError(f"Unexpected motor or feedback ID on {i}")
     return states

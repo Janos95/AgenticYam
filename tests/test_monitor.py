@@ -91,12 +91,12 @@ def test_operator_launch_waits_for_ready(monkeypatch, tmp_path):
         started.set()
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(live.shutil, "which", lambda name: "/fake/codex")
+    monkeypatch.setattr(live.shutil, "which", lambda name: name == "claude")
     monkeypatch.setattr(live, "stopped", lambda: False)
     monkeypatch.setattr(live.subprocess, "run", run)
     task = "A goal with spaces"
-    gate = live.prepare_operator(workspace, tmp_path, task)
+    gate = live.prepare_operator(workspace, tmp_path, task, "claude-opus-5-6")
     assert not started.wait(0.05)
     gate.set()
     assert started.wait(2)
-    assert calls == [[live.TOOLS.parent / "tools/operator.sh", workspace, task]]
+    assert calls == [[live.TOOLS.parent / "tools/operator.sh", workspace, task, "claude-opus-5-6"]]

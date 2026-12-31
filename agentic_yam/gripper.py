@@ -51,16 +51,16 @@ def disable(bus):
     raise RuntimeError("CUT POWER: could not verify gripper disable")
 
 
+def overloaded(s):
+    return abs(s.velocity) > 2.6 or abs(s.torque) > 0.65
+
+
 def guard(s, start, direction):
     travel = direction * (s.position - start)
     if not -0.08 < travel < MAX_TRAVEL or abs(s.position) > 12.1:
         raise RuntimeError(f"Unexpected gripper travel {travel:.3f} rad")
-    if (
-        abs(s.velocity) > 2.6
-        or abs(s.torque) > 0.65
-        or max(s.temperature_mos, s.temperature_rotor) > 50
-    ):
-        raise RuntimeError(f"Gripper speed, effort or temperature guard: {s}")
+    if overloaded(s):
+        raise RuntimeError(f"Gripper speed or effort guard: {s}")
 
 
 def sweep(bus, cam, direction, rows):

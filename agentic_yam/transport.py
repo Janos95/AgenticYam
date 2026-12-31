@@ -13,7 +13,7 @@ import time
 import can
 import usb.core
 import usb.util
-from gs_usb.constants import CAN_ERR_FLAG, GS_CAN_MODE_LISTEN_ONLY
+from gs_usb.constants import CAN_ERR_FLAG
 from gs_usb.gs_usb import GsUsb
 from i2rt.motor_drivers.utils import DM_DISABLE
 
@@ -71,12 +71,11 @@ def frames(raw):
 class MacBus(can.BusABC):
     """One exclusive USB interface. No device reset, firmware flashing or OS driver changes."""
 
-    def __init__(self, serial=None, *, listen=False):
+    def __init__(self, serial=None):
         self.adapter = select_adapter(serial)
         self.usb = self.adapter.gs_usb
         self.channel_info = self.usb.product
         self.usb.default_timeout = 100
-        self.listen = listen
         self.failed = None
         self.stop_event = threading.Event()
         self.inbox = queue.Queue(maxsize=2048)
@@ -84,7 +83,6 @@ class MacBus(can.BusABC):
         self.pending = {}
         for i in range(10):
             self.slots.put(i)
-        self.sent = self.replies = self.echoes = 0
         self.reader = threading.Thread(target=self._pump, name="candlelight-rx", daemon=True)
         # Claim first, before even stopping the CAN controller. Never interrupt another owner.
         usb.util.claim_interface(self.usb, 0)
@@ -94,12 +92,11 @@ class MacBus(can.BusABC):
             timing = can.BitTiming.from_sample_point(
                 f_clock=self.clock, bitrate=RATE, sample_point=87.5
             )
-            mode = GS_CAN_MODE_LISTEN_ONLY if listen else 0
-            if mode & ~capability.feature or timing.bitrate != RATE:
-                raise RuntimeError("Requested CAN mode or bit timing unsupported")
+            if timing.bitrate != RATE:
+                raise RuntimeError("Requested bit timing unsupported")
             self._mode(0)
             self.adapter.set_timing(1, timing.tseg1 - 1, timing.tseg2, timing.sjw, timing.brp)
-            self._mode(1, mode)
+            self._mode(1)
             super().__init__(channel="yam")
             self.reader.start()
             time.sleep(0.05)
@@ -108,8 +105,8 @@ class MacBus(can.BusABC):
             self.shutdown()
             raise
 
-    def _mode(self, state, flags=0):
-        self.usb.ctrl_transfer(0x41, 2, 0, 0, struct.pack("<II", state, flags))
+    def _mode(self, state):
+        self.usb.ctrl_transfer(0x41, 2, 0, 0, struct.pack("<II", state, 0))
 
     def _pump(self):
         # Short synchronous USB read timeouts can drop packets on macOS.
@@ -124,9 +121,7 @@ class MacBus(can.BusABC):
                     if echo != RX:
                         if self.pending.pop(echo, None) is not None:
                             self.slots.put_nowait(echo)
-                            self.echoes += 1
                     elif addr <= 0x7FF:
-                        self.replies += 1
                         self.inbox.put_nowait(
                             can.Message(
                                 timestamp=time.time(),
@@ -164,7 +159,7 @@ class MacBus(can.BusABC):
 
     def send(self, msg, timeout=None):
         self._check()
-        if self.listen or not is_query(msg):
+        if not is_query(msg):
             raise can.CanOperationError(
                 "Diagnostic channel permits only YAM register reads or status queries"
             )
@@ -172,8 +167,6 @@ class MacBus(can.BusABC):
 
     def _send(self, msg, timeout):
         self._check(msg)
-        if self.listen:
-            raise can.CanOperationError("Listen-only session")
         wait = 0.05 if timeout is None else max(0.0, min(timeout, 0.1))
         try:
             slot = self.slots.get(timeout=wait)
@@ -186,7 +179,6 @@ class MacBus(can.BusABC):
             if self.usb.write(0x02, packet, timeout=max(1, int(wait * 1000))) != len(packet):
                 self.failed = can.CanOperationError("Short CAN write")
                 raise self.failed
-            self.sent += 1
         except usb.core.USBError as exc:
             self.failed = exc
             raise can.CanOperationError(f"USB write failed: {exc}") from exc
