@@ -19,6 +19,17 @@ def stopped(folder=PANEL):
         return True
 
 
+def stop_reason(folder=PANEL):
+    """Tell a pressed button from a panel that went quiet. Read it before latching."""
+    if (folder / "STOP").exists():
+        return "STOP pressed"
+    try:
+        age = time.monotonic() - float((folder / "heartbeat").read_text())
+        return f"Panel silent for {age:.2f} s"
+    except (ValueError, OSError):
+        return "Panel not running"
+
+
 def label(message, folder=PANEL):
     path = folder / "status.new"
     path.write_text(message)

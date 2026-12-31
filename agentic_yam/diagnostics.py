@@ -35,7 +35,7 @@ def request(i, opcode=0xCC, register=0):
     )
 
 
-def response(bus, i, timeout=0.020, *, disabling=False):
+def response(bus, i, timeout=0.020, *, disabling=False, late=False):
     deadline = time.monotonic() + timeout
     while (reply := bus.recv(timeout)) is not None:
         if (
@@ -46,15 +46,18 @@ def response(bus, i, timeout=0.020, *, disabling=False):
             and (not disabling or reply.data[0] == i)
         ):
             return reply.data
-        # Only shutdown may skip late motion feedback. Never extend the deadline.
+        # In motion and shutdown, skip the late answer to a command that was resent.
+        # Never extend the deadline.
         timeout = deadline - time.monotonic()
-        if not disabling or timeout <= 0:
+        if late and timeout <= 0:
+            break
+        if not late or not 0x11 <= reply.arbitration_id <= 0x17:
             raise RuntimeError(f"Unexpected reply to motor {i}: {reply}")
     raise FeedbackTimeout(f"No reply from motor {i}")
 
 
 def drive_state(bus, i, enabled, timeout=0.020):
-    data = response(bus, i, timeout, disabling=not enabled)
+    data = response(bus, i, timeout, disabling=not enabled, late=True)
     state = unpack_mit_feedback(data, SCALES[i])
     if state.error != int(enabled):
         raise RuntimeError(f"Motor {i} responded with state {state.error}, expected {int(enabled)}")

@@ -68,14 +68,13 @@ def reply(i, enabled=True):
     return can.Message(arbitration_id=i + 16, is_extended_id=False, data=data)
 
 
-def test_late_feedback_is_awaited_without_retransmission(monkeypatch):
+def test_a_cycle_continues_after_a_missed_reply(monkeypatch):
     arm = sup.Arm(Mock(), Cell(), REST)
     arm.freeze = Mock()
     monkeypatch.setattr(sup, "stopped", lambda: False)
     arm.bus.recv.side_effect = [None, *map(reply, sup.JOINTS)]
     arm.tick(REST)
-    assert [c.args[0].arbitration_id for c in arm.bus._send.call_args_list] == list(sup.JOINTS)
-    assert 0 <= arm.bus.recv.call_args_list[1].args[0] <= 0.05
+    assert [c.args[0].arbitration_id for c in arm.bus._send.call_args_list] == [1, *sup.JOINTS]
     arm.freeze.assert_not_called()
 
 
@@ -114,28 +113,48 @@ def test_an_error_holds_then_goes_home(monkeypatch):
         sup.carry_out(arm, transfer, [], None)
 
 
-def test_no_blind_retry():
+def test_missed_replies_are_sent_again():
     arm = sup.Arm(Mock(), Cell(), REST)
+    # One lost reply, then a late answer from another motor ahead of the right one.
+    arm.bus.recv.side_effect = [None, reply(3), reply(6)]
+    assert arm.drive(6, sup.DM_ENABLE).error == 1
+    assert arm.bus._send.call_count == 2
+    # A dead motor still ends the run, and a failed write is never repeated.
+    arm.bus.recv.side_effect = None
     arm.bus.recv.return_value = None
-    with pytest.raises(TimeoutError):
+    arm.bus._send.reset_mock()
+    with pytest.raises(TimeoutError, match="after 15 attempts"):
         arm.drive(7, sup.gripper.drive_frame(0))
-    assert arm.bus.recv.call_count == 2
+    assert arm.bus._send.call_count == 15
+    arm.bus._send.reset_mock()
+    arm.bus._send.side_effect = can.CanOperationError("write")
+    with pytest.raises(can.CanError, match="write"):
+        arm.drive(7, sup.gripper.drive_frame(0))
     arm.bus._send.assert_called_once()
-    arm.bus._send.side_effect = TimeoutError("write")
-    with pytest.raises(TimeoutError, match="write"):
-        arm.drive(7, sup.gripper.drive_frame(0))
-    assert arm.bus.recv.call_count == 2
 
 
-@pytest.mark.parametrize("missing", [False, True])
+def test_waits_for_the_arm_to_settle(monkeypatch):
+    monkeypatch.setattr(sup.time, "sleep", lambda _: None)
+    check = Mock(side_effect=[RuntimeError("still moving"), {}])
+    monkeypatch.setattr(sup, "check_idle", check)
+    assert sup.settled(Mock()) == {} and check.call_count == 2
+    check.side_effect = RuntimeError("enabled")
+    with pytest.raises(RuntimeError, match="enabled"):
+        sup.settled(Mock(), seconds=0)
+
+
+@pytest.mark.parametrize("missing", [0, 1, 15])
 def test_disable_with_late_motion_replies(missing):
     arm = sup.Arm(Mock(), Cell(), REST)
     arm.hand_on = True
     arm.enabled = list(sup.JOINTS)
-    order = list(range(7, 0, -1))
-    ack = [None if missing and i == 5 else reply(i, False) for i in order]
+    ack, order = [], []
+    for i in range(7, 0, -1):
+        lost = missing if i == 5 else 0
+        ack += [None] * lost + ([] if lost == 15 else [reply(i, False)])
+        order += [i] * min(lost + 1, 15)
     arm.bus.recv.side_effect = [reply(3), reply(7), *ack]
-    if missing:
+    if missing == 15:
         with pytest.raises(RuntimeError, match=r"Disable unverified for \[5\]"):
             arm.disable()
     else:
@@ -235,7 +254,7 @@ def test_session_always_disables(monkeypatch, tmp_path, fail):
             self.q = target.copy()
 
     class Live:
-        def __init__(self, *args, rest):
+        def __init__(self, *args, rest, minutes):
             assert np.allclose(rest, FOLDED)
 
         def run(self, steps, ready):

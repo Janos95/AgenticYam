@@ -38,6 +38,7 @@ def prepare_operator(workspace, folder, task, model):
     repo = TOOLS.parent
     shutil.copyfile(repo / "plans/operator.txt", folder / "operator.txt")
     ready = threading.Event()
+    ready.finished = threading.Event()  # The operator has exited, with or without going home.
 
     def launch():
         ready.wait()
@@ -52,22 +53,26 @@ def prepare_operator(workspace, folder, task, model):
             )
             if result.returncode:
                 print(f"{model} exited {result.returncode}. Check {folder}/model.log", flush=True)
+        ready.finished.set()
 
     threading.Thread(target=launch, daemon=True).start()
     return ready
 
 
 class Live(Motion):
-    def __init__(self, arm, cam, folder, pool, workspace, rest=REST):
+    def __init__(self, arm, cam, folder, pool, workspace, rest=REST, minutes=15):
         super().__init__(arm, cam, folder, rest)
         self.pool = pool
         self.workspace = workspace
+        self.minutes = minutes  # For a model, from its first image, not counting pauses.
         self.seq = 0
 
     def save(self):
         super().save()
         with suppress(OSError):
             shutil.copyfile(self.workspace / "mcp.jsonl", self.folder / "mcp.jsonl")
+        for image in self.workspace.glob("scene-*.jpg"):
+            shutil.copyfile(image, self.folder / image.name)
 
     def plan(self, solve, *args):
         work = self.pool.submit(solve, self.nominal, *args)
@@ -168,13 +173,14 @@ class Live(Motion):
         if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
             return self.report(key, [], "Invalid command")
         now = time.monotonic()
-        if (
-            msg.get("view") != self.view_id
-            or not isinstance(sent, (int, float))
-            or sent < self.arm.resumed_at
-            or not now - 3 < sent <= now
-        ):
-            return self.report(key, cmd, "Stale command")
+        if not isinstance(sent, (int, float)) or sent > now:
+            return self.report(key, cmd, "Not executed: invalid send time")
+        if sent < self.arm.resumed_at:
+            return self.report(key, cmd, "Not executed: the arm was paused")
+        if msg.get("view") != self.view_id:
+            return self.report(key, cmd, "Not executed: based on an older image")
+        if sent <= now - 3:
+            return self.report(key, cmd, "Not executed: the command arrived too late")
         error = None
         try:
             home_steps = self.move_request(cmd)
@@ -190,8 +196,14 @@ class Live(Motion):
             self.start_hand()
             home_steps = self.serve(operator_ready)
         except HomeRequested:
+            self.ended("Back to home pressed")
             home_steps = None
         self.go_home(home_steps)
+
+    def ended(self, how):
+        """Why the run ended, kept with the recording. It says nothing about the task itself."""
+        print("Run ended:", how, flush=True)
+        (self.folder / "ended.txt").write_text(how + "\n")
 
     def serve(self, operator_ready):
         """Carry out the model's requests until it asks for home. Returns the way there."""
@@ -203,9 +215,16 @@ class Live(Motion):
             if operator_ready is not None:
                 operator_ready.set()
             print("AGENT INTERFACE READY", self.workspace, flush=True)
+            until = self.clock() + 60 * self.minutes
             while True:
                 self.tick(self.nominal)
+                if operator_ready is not None and self.clock() > until:
+                    self.ended(f"Timed out after {self.minutes:g} minutes")
+                    return self.plan(way_home, self.rest)
                 if not channel.exists():
+                    if operator_ready is not None and operator_ready.finished.is_set():
+                        self.ended("The model quit")
+                        return self.plan(way_home, self.rest)
                     continue
                 # Keep the single request slot occupied through publication of the reply.
                 try:
@@ -215,6 +234,7 @@ class Live(Motion):
                 finally:
                     channel.unlink(missing_ok=True)
                 if home_steps:
+                    self.ended("The model asked for home")
                     return home_steps
         finally:
             ready.unlink(missing_ok=True)

@@ -7,7 +7,7 @@ import numpy as np
 from i2rt.motor_drivers.utils import DM_ENABLE
 
 from . import gripper
-from .interlock import label, stopped
+from .interlock import label, stop_reason, stopped
 from .path import REST
 
 OPEN = -1.1
@@ -55,7 +55,7 @@ class Motion:
         a.tick(target + self.bias)
         if self.hand is not None:
             if stopped():
-                a.freeze("STOP requested")
+                a.freeze(stop_reason())
             # Damped servo. Clamp closing effort to well below the empty calibration.
             effort = float(np.clip((self.demand - self.hand.position) * 1.5, -0.26, 0.22))
             if self.demand == PINCH:

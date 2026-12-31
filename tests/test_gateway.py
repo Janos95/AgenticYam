@@ -135,13 +135,19 @@ def test_stale_request_replies_without_motion(monkeypatch, tmp_path):
     task.move_request = lambda cmd: pytest.fail("stale command reached motion")
     task.report("initial", ["view"])
     old = (folder / "ready").read_text()
-    for sent in [8.9, 10, 10.1, 6]:
+    for sent, resumed, reason in [
+        (8.9, 9, "the arm was paused"),
+        (10, 9, "based on an older image"),
+        (10.1, 9, "invalid send time"),
+        (6, 0, "the command arrived too late"),
+    ]:
+        arm.resumed_at = resumed
         key = uuid.uuid4().hex
         view = old if sent == 10 else task.view_id
         msg = dict(view=view, id=key, cmd=["close"], sent=sent)
         task.handle(json.dumps(msg))
         result = json.loads((folder / f"{key}.json").read_text())
-        assert result["error"] == "Stale command"
+        assert result["error"] == f"Not executed: {reason}"
         assert (folder / "ready").read_text() != view
 
 
@@ -194,7 +200,8 @@ def test_invalid_roll_paths():
         route(q, [], roll=-100)
 
 
-def test_live_loop(monkeypatch, tmp_path):
+@pytest.mark.parametrize("end", ["asked for home", "quit", "Timed out"])
+def test_live_loop(monkeypatch, tmp_path, end):
     """Run real IK, path checks, gripper state and protocol with simulated hardware."""
     clock = [0.0]
 
@@ -281,7 +288,17 @@ def test_live_loop(monkeypatch, tmp_path):
         Arm(), SimpleNamespace(latest=b"frame", check=lambda: None), tmp_path, Pool(), workspace
     )
     ready = threading.Event()
+    ready.finished = threading.Event()
+    if end != "asked for home":
+        pending.clear()
+    if end == "quit":
+        ready.finished.set()
     task.run(prepare(), ready)
+    assert end in (tmp_path / "ended.txt").read_text()
+    if end != "asked for home":
+        assert (clock[0] > 900) == (end == "Timed out")
+        assert np.allclose(task.arm.q, REST, atol=0.004) and task.hand is None
+        return
     assert ready.is_set()
     results = [json.loads((workspace / (key + ".json")).read_text()) for key in ids]
     assert [i for i, r in enumerate(results) if r["error"]] == [4, 6, 10]

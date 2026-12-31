@@ -42,6 +42,10 @@ def main():
     agent = sub.add_parser("agent", help="MOTION: rest, start pose, then a model until home")
     agent.add_argument("--task", help="Start the model with this goal after the first view")
     agent.add_argument("--model", help="claude-* runs in Claude Code, others in Codex")
+    agent.add_argument("--phone", help="iPhone model ID, such as iPhone16,1, as a second view")
+    agent.add_argument(
+        "--minutes", type=float, default=15, help="go home after this, 15 by default"
+    )
     teleop = sub.add_parser("teleop", help="MOTION: I2RT leader and follower teleoperation")
     teleop.add_argument("leader", help="CANable serial number of the leader")
     teleop.add_argument("--leader-only", action="store_true", help="only float the leader")
@@ -57,7 +61,7 @@ def main():
     elif args.action == "agent":
         from .supervised import MODEL, run
 
-        run(args.task, args.serial, args.model or MODEL, args.confirmed)
+        run(args.task, args.serial, args.model or MODEL, args.confirmed, args.phone, args.minutes)
     elif args.action == "teleop":
         from .teleop import run
 

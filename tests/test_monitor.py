@@ -100,3 +100,75 @@ def test_operator_launch_waits_for_ready(monkeypatch, tmp_path):
     gate.set()
     assert started.wait(2)
     assert calls == [[live.TOOLS.parent / "tools/operator.sh", workspace, task, "claude-opus-5-6"]]
+
+
+def test_second_camera(tmp_path):
+    """The reply carries a phone image from after the arm settled, or says there is none."""
+    import threading
+    import time
+
+    folder = new_workspace(tmp_path)
+    script = Path(__file__).resolve().parents[1] / "tools" / "act.py"
+    params = StdioServerParameters(command=sys.executable, args=["-I", str(script)], cwd=folder)
+    (folder / "wrist.jpg").write_bytes(b"wrist")
+    (folder / "key.json").write_text(json.dumps(dict(n=1, image="wrist.jpg", error=None)))
+    (folder / "ready").write_text("key")
+    (folder / "scene.jpg").write_bytes(b"before")
+
+    def refresh():
+        time.sleep(1)
+        (folder / "scene.tmp").write_bytes(b"after")
+        (folder / "scene.tmp").rename(folder / "scene.jpg")
+
+    async def run():
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+            first = asyncio.create_task(session.call_tool("step", {"action": "view", "n": 0}))
+            threading.Thread(target=refresh).start()
+            text, *images = (await first).content
+            assert [base64.b64decode(i.data) for i in images] == [b"wrist", b"after"]
+            assert "fixed_camera" not in json.loads(text.text)
+            text, *images = (await session.call_tool("step", {"action": "view", "n": 0})).content
+            assert [base64.b64decode(i.data) for i in images] == [b"wrist"]
+            assert json.loads(text.text)["fixed_camera"] == "no image"
+            # An action's two images belong to the same step on the panel.
+            pending = asyncio.create_task(session.call_tool("step", {"action": "close", "n": 1}))
+            async with asyncio.timeout(3):
+                while not (folder / "next").exists():
+                    await asyncio.sleep(0.01)
+            key = json.loads((folder / "next").read_text())["id"]
+            (folder / f"{key}-view.jpg").write_bytes(b"closed")
+            data = dict(n=2, image=f"{key}-view.jpg", error=None)
+            (folder / "reply").write_text(json.dumps(data))
+            (folder / "reply").rename(folder / f"{key}.json")
+            threading.Thread(target=refresh).start()
+            assert len((await pending).content) == 3
+            rows = json.loads((folder / "history.json").read_text())
+            assert rows == [dict(id=key, cmd=["close"], state="done", scene="scene-002.jpg")]
+
+    asyncio.run(run())
+    assert (folder / "scene-001.jpg").read_bytes() == b"after"
+    Live(None, None, tmp_path, None, folder).save()
+    assert (tmp_path / "scene-001.jpg").exists()
+
+
+def test_prompt_mentions_only_the_cameras_in_use(tmp_path):
+    import os
+
+    folder = new_workspace(tmp_path)
+    (folder / "ready").write_text("key")
+    (tmp_path / "codex").write_text("#!/bin/sh\ncat\n")
+    (tmp_path / "codex").chmod(0o755)
+    script = Path(__file__).resolve().parents[1] / "tools" / "operator.sh"
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}")
+    task = r"Say \1 & 'done'"
+
+    def prompt():
+        cmd = [script, folder, task, "gpt-6.3-astra"]
+        return subprocess.run(cmd, env=env, capture_output=True, text=True, check=True).stdout
+
+    alone = prompt()
+    assert f"\nTask: {task}\n" in alone and "second image" not in alone and "[phone]" not in alone
+    (folder / "scene.jpg").touch()
+    both = prompt()
+    assert "\nEach reply also has a second image" in both and "[phone]" not in both

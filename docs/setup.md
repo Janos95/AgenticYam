@@ -114,18 +114,22 @@ For manual launch, omit `--task`, wait for AGENT INTERFACE READY, and set `WORKS
 
 The launcher starts one ephemeral session at medium effort with a session-local MCP server. Only its `yam.step` tool is approved. Claude gets no other tools, Codex a read-only shell. No global MCP settings are changed.
 
+A model has 15 minutes from its first image, not counting pauses (`--minutes` changes this). Then the arm goes home. `ended.txt` in the recording says why each run ended.
+
+Add `--phone iPhone16,1` (the phone's model ID, listed by `system_profiler SPCameraDataType`) to give the model a second view from an iPhone. Lock it and place it still, to the right of the arm. Each reply then also carries an image taken after the arm settled, saved as `scene-NNN.jpg`. If the phone drops out, the run continues with the wrist camera and the reply says so.
+
 The first `step(action="view", n=0)` reads the latest observation without requesting motion. Subsequent calls pass one action string and the last returned number `n`. The tool returns measurements and the original wrist JPEG together. Only one command may be pending or in progress. The supervisor rejects requests from an older observation, before the last resume, or at least three seconds old. A home reply acknowledges the request before retraction. Confirm the final drive status in the supervisor.
 
 Each run saves `mcp.jsonl` with monotonic timestamps in seconds. Subtract an observation’s `t` from the next command’s `t` with the same `n` to measure the gap between steps. This includes transport, image processing and model time. Commands that fail before returning an observation have only a command entry.
 
 A rejected plan returns the reason. An IK error can include an estimated out-of-range joint angle at an intermediate point. This estimate is diagnostic only and never becomes a target.
 
-Without a command the arm holds its pose. The return has no object avoidance. Wait for the terminal to confirm all drives disabled.
+If the operator exits without going home, the arm goes home by itself. A manual session holds its pose until the next command. The return has no object avoidance. Wait for the terminal to confirm all drives disabled.
 
-If a setpoint reply misses its deadline, the controller uses the remaining time in the 50 ms cycle to wait for that same reply. Missing feedback still ends the run and triggers an attempt to disable the drives. A failed CAN reader cannot verify shutdown.
+If a motor misses a reply, the command is sent again up to 15 times, as in I2RT's driver, and the terminal says so. After that, missing feedback ends the run and triggers an attempt to disable the drives. A failed CAN reader cannot verify shutdown.
 
 Render an existing run offline with `uv run python tools/replay_arm.py captures/agent-YYYYMMDD-HHMMSS`. The recording preserves the time between samples, including frozen frames during a hold. It buffers up to 1,450 frames. Action snapshots and measurements are stored separately.
 
 ### Floating panel
 
-The live ELP preview remains on while the panel runs. The last three commands are ordered left to right. A pending tile shows dots until the client receives its result. Hold a thumbnail to see the wrist frame. Each reply has its own 1920×1080 JPEG. The panel and the model receive the same frame. The live preview runs independently of the controller's timestamp checks. The stop is software only.
+The live ELP preview remains on while the panel runs. During a run with `--phone` the panel widens and shows the live iPhone view beside it, black if its image is older than two seconds. The last three commands are ordered left to right. With two cameras, each is a card with both images the model received. A pending tile shows dots until the client receives its result. Hold a thumbnail to see the wrist frame. Each reply has its own 1920×1080 JPEG. The panel and the model receive the same frame. The live preview runs independently of the controller's timestamp checks. The stop is software only.

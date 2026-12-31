@@ -223,9 +223,33 @@ int main(int argc, char **argv) {
         });
         if (argc > 2 && !strcmp(argv[2], "--test"))
             return selfTest(b);
+        NSView *phone = surface(body, NSZeroRect, 11);
+        body.autoresizingMask = NSViewWidthSizable;
+        // With a phone the panel widens to the left: wrist images left, phone images right.
+        void (^layout)(BOOL) = ^(BOOL two) {
+          CGFloat w = two ? 784 : 408, half = (w - 34) / 2;
+          NSRect f = window.frame;
+          f.origin.x += f.size.width - w;
+          f.size.width = w;
+          [window setFrame:f display:YES];
+          b.frame = NSMakeRect(12, 394, w - 24, 74);
+          again.frame = NSMakeRect(12, 340, half, 44);
+          back.frame = NSMakeRect(22 + half, 340, half, 44);
+          video.frame = two ? NSMakeRect(12, 116, 376, 212) : NSMakeRect(12, 114, 384, 216);
+          phone.frame = NSMakeRect(396, 116, 376, 212);
+          phone.hidden = !two;
+          shown.frame = video.bounds;
+          for (NSUInteger i = 0; i < tiles.count; i++) {
+              Observation *t = tiles[i];
+              t.frame = two ? NSMakeRect(12 + 256 * i, 10, 248, 98) : NSMakeRect(12 + 131 * i, 11, 122, 91);
+              [t arrange];
+          }
+        };
+        layout(NO);
         [window makeKeyAndOrderFront:nil];
         startPreview(video);
         watchPhotos(tiles);
+        watchPhone(phone, layout);
         [window orderFrontRegardless];
         [NSTimer
             scheduledTimerWithTimeInterval:.04

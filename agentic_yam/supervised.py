@@ -16,11 +16,11 @@ import numpy as np
 from i2rt.motor_drivers.utils import DM_DISABLE, DM_ENABLE, pack_mit
 
 from . import gripper
-from .camera import Camera
+from .camera import Camera, scene
 from .cell import HW, LEASH, Cell
 from .diagnostics import SCALES, FeedbackTimeout, check_idle, drive_state, read_uint, verify
 from .gateway import prepare
-from .interlock import PANEL, label, latch, session, stopped
+from .interlock import PANEL, label, latch, session, stop_reason, stopped
 from .live import Live, new_workspace, prepare_operator
 from .path import blend, supported
 from .recovery import HomeRequested, clear_actions, hold
@@ -44,6 +44,19 @@ def exchange(bus, i, data, enabled):
         raise ValueError("Not a supported arm command")
     bus._send(can.Message(arbitration_id=i, is_extended_id=False, data=data), 0.015)
     return drive_state(bus, i, enabled, 0.022)
+
+
+def resend(i, send):
+    """I2RT's driver also tries 15 times. That stays below the motors' own 0.4 s watchdog."""
+    for n in range(15):
+        try:
+            state = send()
+        except FeedbackTimeout:
+            continue
+        if n:
+            print(f"Motor {i} missed {n} replies, sent again", flush=True)
+        return state
+    raise FeedbackTimeout(f"No reply from motor {i} after 15 attempts")
 
 
 class Arm:
@@ -78,9 +91,9 @@ class Arm:
         for i in reversed(motors):
             try:
                 if i == gripper.ID:
-                    gripper.command(self.bus, DM_DISABLE, False)
+                    resend(i, lambda: gripper.command(self.bus, DM_DISABLE, False))
                 else:
-                    exchange(self.bus, i, DM_DISABLE, False)
+                    resend(i, lambda i=i: exchange(self.bus, i, DM_DISABLE, False))
             except Exception:
                 errors.append(i)
         if errors:
@@ -89,13 +102,9 @@ class Arm:
         self.hand_on = False
 
     def drive(self, i, data):
-        try:
-            if i == gripper.ID:
-                return gripper.command(self.bus, data, True)
-            return exchange(self.bus, i, data, True)
-        except FeedbackTimeout:
-            # One outstanding setpoint. Wait for its reply within this cycle, never resend.
-            return drive_state(self.bus, i, True, max(0, self.t + 0.05 - time.monotonic()))
+        if i == gripper.ID:
+            return resend(i, lambda: gripper.command(self.bus, data, True))
+        return resend(i, lambda: exchange(self.bus, i, data, True))
 
     def tick(self, target, scale=1.0):
         # Pinned SDK YAM gains and gravity multipliers, zero velocity reference.
@@ -110,7 +119,7 @@ class Arm:
         t = time.monotonic()
         if not self.latched and stopped():
             self.latched = True
-            self.freeze("STOP requested")
+            self.freeze(stop_reason())
             return
         self.t = t
         out = []
@@ -128,6 +137,18 @@ class Arm:
 
     def freeze(self, reason, resume=True):
         hold(self, reason, resume)
+
+
+def settled(bus, seconds=4):
+    """Confirm that every motor is off. An arm switched off in mid-air first needs to come to rest."""
+    until = time.monotonic() + seconds
+    while True:
+        time.sleep(0.4)
+        try:
+            return check_idle(bus)
+        except RuntimeError:
+            if time.monotonic() > until:
+                raise
 
 
 def carry_out(arm, transfer, steps, operator_ready):
@@ -149,7 +170,7 @@ def carry_out(arm, transfer, steps, operator_ready):
             job = transfer.go_home
 
 
-def run(task=None, serial=None, model=MODEL, confirmed=False):
+def run(task=None, serial=None, model=MODEL, confirmed=False, phone=None, minutes=15):
     """Rest, start pose, then the model until home. Without a task, wait for a manual operator."""
     if task is not None:
         if not task.strip():
@@ -173,7 +194,12 @@ def run(task=None, serial=None, model=MODEL, confirmed=False):
     print(folder, flush=True)
     operator_ready = prepare_operator(workspace, folder, task, model) if task else None
     cell = Cell()
-    with session(PANEL), Camera().stream() as cam, MacBus(serial) as bus:
+    with (
+        session(PANEL),
+        Camera().stream() as cam,
+        scene(phone, workspace),
+        MacBus(serial) as bus,
+    ):
         state = check_idle(bus, True)
         if any(read_uint(bus, i, 9) != 8000 or read_uint(bus, i, 10) != 1 for i in MOTORS):
             raise RuntimeError("Watchdog or mode mismatch")
@@ -199,7 +225,7 @@ def run(task=None, serial=None, model=MODEL, confirmed=False):
             ramp = time.monotonic()
             while time.monotonic() - ramp < 0.9:
                 arm.tick(q, blend((time.monotonic() - ramp) / 0.9))
-            transfer = Live(arm, cam, folder, pool, workspace, rest=q)
+            transfer = Live(arm, cam, folder, pool, workspace, rest=q, minutes=minutes)
             arm.transfer = transfer
             carry_out(arm, transfer, steps, operator_ready)
             if max(abs(arm.q - q)) > 0.055:
@@ -211,8 +237,7 @@ def run(task=None, serial=None, model=MODEL, confirmed=False):
         finally:
             try:
                 arm.disable()
-                time.sleep(0.4)
-                check_idle(bus)
+                settled(bus)
                 label("Idle • Drives disabled")
             finally:
                 gc.enable()

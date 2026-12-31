@@ -82,6 +82,26 @@ class Camera:
                 )
 
 
+@contextmanager
+def scene(model, workspace):
+    """Second view from an iPhone. The model's tool reads scene.jpg, never the servo loop."""
+    if not model:
+        yield
+        return
+    path = (workspace / "scene.jpg").resolve()
+    proc = subprocess.Popen([TOOLS / "scene", model, path])
+    try:
+        end = time.monotonic() + 15
+        while not path.exists():
+            if proc.poll() is not None or time.monotonic() > end:
+                raise RuntimeError(f"No picture from {model}. Lock the phone and keep it still")
+            time.sleep(0.05)
+        yield
+    finally:
+        proc.terminate()
+        proc.wait()
+
+
 def still(path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

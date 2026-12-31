@@ -26,7 +26,7 @@ case $model in
     claude*) run=claude_cli ;;
     *) run=codex_cli ;;
 esac
-{
-    cat "$repo/plans/operator.txt"
-    printf '\n%s\n' "$task"
-} | $run
+# The [phone] line only applies when there is a second camera.
+if test -f "$workspace/scene.jpg"; then phone='s/^\[phone\] //'; else phone='/^\[phone\]/,/^$/d'; fi
+sed "$phone" "$repo/plans/operator.txt" |
+    "$python" -I -c 'import sys; print(sys.stdin.read().replace("{task}", sys.argv[1]), end="")' "$task" | $run
